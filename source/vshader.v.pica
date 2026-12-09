@@ -81,9 +81,11 @@
 
 	; outclr = clamp r1 to [0,1]
 	min outclr, ones, r1
+	mov outclr.w, ones ; alpha toujours opaque
 
 	; We're finished
 	end
 .end
+
 
 

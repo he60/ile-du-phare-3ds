@@ -15,8 +15,8 @@
 typedef struct { float position[3]; float texcoord[2]; float normal[3]; } vertex;
 #include <math.h>
 
-#define ILE_SEGMENTS 16
-#define RINGS        4
+#define ILE_SEGMENTS 24
+#define RINGS        6
 #define ILE_VERTS    (ILE_SEGMENTS * 3 * 2 * RINGS)
 
 static vertex ile[ILE_VERTS];
@@ -36,7 +36,8 @@ static void set_vertex(vertex* v, float x, float y, float z,
 // Rayon du bord à l'angle numéro i (varie un peu pour un contour irrégulier)
 static float rayon(int i)
 {
-    return 1.0f * (0.85f + 0.15f * sinf(i * 2.3f));
+    float a = i * 2.0f * M_PI / ILE_SEGMENTS;   // contour irrégulier mais lisse
+    return 0.85f + 0.10f * sinf(3.0f * a + 1.0f) + 0.05f * sinf(5.0f * a);
 }
 
 // Hauteur du terrain au point (x,z). R = rayon du bord dans cette direction.
@@ -45,7 +46,7 @@ static float hgt(float x, float z, float R)
 {
     float t2 = (x * x + z * z) / (R * R);
     if (t2 > 1.0f) t2 = 1.0f;
-    return (1.0f - t2) * (0.25f + 0.12f * sinf(3.0f * x) * cosf(2.0f * z));
+    return (1.0f - t2) * (0.30f + 0.22f * sinf(3.0f * x + 0.5f) * cosf(2.5f * z));
 }
 
 // Point du dessus : angle numéro i, anneau numéro k (0 = centre, RINGS = bord)
@@ -327,6 +328,7 @@ static bool makeSkyTexture(C3D_Tex* tex)
 static vertex dome[DOME_VERTS];
 static vertex sun[SUN_VERTS];      // carré centré sur l'origine, déplacé par une matrice
 static vertex stars[STAR_VERTS];
+static vertex shq[6];              // carré horizontal (plan XZ) pour les ombres des arbres
 static C3D_Tex sun_tex;
 
 // Point du dôme : angle i, anneau k (0 = un peu sous l'horizon, DOME_RINGS = zénith)
@@ -378,6 +380,17 @@ static void build_sky(void)
 		sun[i].texcoord[0] = q[i][2];
 		sun[i].texcoord[1] = q[i][3];
 		sun[i].normal[0] = 0; sun[i].normal[1] = 0; sun[i].normal[2] = 1;
+	}
+
+	// Carré d'ombre : plan XZ, de -1 à 1
+	for (int i = 0; i < 6; i++)
+	{
+		shq[i].position[0] = q[i][0];
+		shq[i].position[1] = 0.0f;
+		shq[i].position[2] = q[i][1];
+		shq[i].texcoord[0] = q[i][2];
+		shq[i].texcoord[1] = q[i][3];
+		shq[i].normal[0] = 0; shq[i].normal[1] = 1; shq[i].normal[2] = 0;
 	}
 
 	// Étoiles : petits carrés sur le dôme, au-dessus de l'horizon
@@ -501,14 +514,15 @@ static void sceneInit(void)
 	build_island();
 	build_trees();
 	build_sky();
-	size_t szTotal = sizeof(ile) + sizeof(tree) + sizeof(dome) + sizeof(sun) + sizeof(stars);
+	size_t szTotal = sizeof(ile) + sizeof(tree) + sizeof(dome) + sizeof(sun) + sizeof(stars) + sizeof(shq);
 	vbo_data = linearAlloc(szTotal);
 	char* p = (char*)vbo_data;
 	memcpy(p, ile, sizeof(ile));     p += sizeof(ile);
 	memcpy(p, tree, sizeof(tree));   p += sizeof(tree);
 	memcpy(p, dome, sizeof(dome));   p += sizeof(dome);
 	memcpy(p, sun, sizeof(sun));     p += sizeof(sun);
-	memcpy(p, stars, sizeof(stars));
+	memcpy(p, stars, sizeof(stars)); p += sizeof(stars);
+	memcpy(p, shq, sizeof(shq));
 
 	// Configure buffers
 	C3D_BufInfo* bufInfo = C3D_GetBufInfo();
@@ -556,6 +570,7 @@ static void sceneRender(void)
 	const int FIRST_DOME = ILE_VERTS + TREE_VERTS;
 	const int FIRST_SUN  = FIRST_DOME + DOME_VERTS;
 	const int FIRST_STAR = FIRST_SUN + SUN_VERTS;
+	const int FIRST_SHADOW = FIRST_STAR + STAR_VERTS;
 
 	// --- Ciel : dessiné en premier, sans éclairage ---
 	{
@@ -623,12 +638,15 @@ static void sceneRender(void)
 	// Lumière : mélange soleil / lune, direction VERS la source (repère vue).
 	// On la ramène un peu vers la caméra (z > 0) pour que la face visible de l'île soit éclairée.
 	float phi = 2.0f * M_PI * (tod - 0.25f);
-	float ws = clamp01(sunElev * 3.0f + 0.5f), wm = 1.0f - ws;
+	float ws = clamp01((sunElev + 0.12f) / 0.24f);
+	ws = ws * ws * (3.0f - 2.0f * ws);      // bascule rapide soleil -> lune autour de l'horizon
+	float wm = 1.0f - ws;
 	float L[3] = {
 		ws * 0.8f * cosf(phi) + wm * -0.8f * cosf(phi),
 		ws * sunElev          + wm * -sunElev,
 		0.45f
 	};
+	if (L[1] < 0.30f) L[1] = 0.30f;   // la lumière vient toujours un peu d'en haut (jamais de face pile)
 	normalize3(L);
 	float H[3] = { L[0], L[1], L[2] + 1.0f };   // vecteur "half" = L + V (V = vers la caméra)
 	normalize3(H);
@@ -639,10 +657,52 @@ static void sceneRender(void)
 	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_lightVec,     -L[0], -L[1], -L[2], 0.0f);
 	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_lightHalfVec, -H[0], -H[1], -H[2], 0.0f);
 	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_lightClr,     cur[12], cur[13], cur[14], 1.0f);
-	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr,       cur[9],  cur[10], cur[11], 1.0f);
+	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr,       fmaxf(cur[9], 0.14f), fmaxf(cur[10], 0.14f), fmaxf(cur[11], 0.18f), 1.0f);
 
 	// Draw the island
 	C3D_DrawArrays(GPU_TRIANGLES, 0, ILE_VERTS);
+
+	// Direction de la lumière dans le repère de l'île (inverse de la rotation = transposée)
+	C3D_Mtx rot;
+	Mtx_Identity(&rot);
+	Mtx_RotateX(&rot, 0.5f, true);
+	Mtx_RotateY(&rot, angleY, true);
+	float Lm[3] = {
+		rot.r[0].x * L[0] + rot.r[1].x * L[1] + rot.r[2].x * L[2],
+		rot.r[0].y * L[0] + rot.r[1].y * L[1] + rot.r[2].y * L[2],
+		rot.r[0].z * L[0] + rot.r[1].z * L[1] + rot.r[2].z * L[2],
+	};
+	// Ombre portée au sol : opposée à la lumière, longueur = hauteur d'arbre * tan(angle)
+	float sdx = -Lm[0], sdz = -Lm[2];
+	float sl = sqrtf(sdx * sdx + sdz * sdz);
+	float shLen = 0.38f * sl / (Lm[1] > 0.15f ? Lm[1] : 0.15f);
+	if (shLen > 0.7f) shLen = 0.7f;
+	if (sl > 0.0001f) { sdx /= sl; sdz /= sl; }
+	float bright = fmaxf(cur[12], fmaxf(cur[13], cur[14]));
+
+	// Ombres des arbres : disques flous noirs étirés, mélangés, sans écriture de profondeur
+	{
+		C3D_TexEnv* henv = C3D_GetTexEnv(0);
+		C3D_TexEnvSrc(henv, C3D_Both, GPU_TEXTURE0, GPU_CONSTANT, 0);
+		C3D_TexEnvColor(henv, abgr(0.0f, 0.0f, 0.0f, 0.55f * clamp01(bright * 1.2f)));
+		C3D_TexBind(0, &sun_tex);
+		C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_COLOR);
+		for (int t = 0; t < NB_TREES; t++)
+		{
+			float x = tree_pos[t][0], z = tree_pos[t][1];
+			float cx = x + sdx * shLen * 0.5f, cz = z + sdz * shLen * 0.5f;
+			C3D_Mtx sm;
+			Mtx_Copy(&sm, &modelView);
+			Mtx_Translate(&sm, cx, ground(cx, cz) + 0.03f, cz, true);
+			Mtx_RotateY(&sm, atan2f(-sdz, sdx), true);
+			Mtx_Scale(&sm, (shLen * 0.5f + 0.10f) * 1.7f, 1.0f, 0.20f);
+			C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &sm);
+			C3D_DrawArrays(GPU_TRIANGLES, FIRST_SHADOW, 6);
+		}
+		C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
+		C3D_TexBind(0, &kitten_tex);
+		C3D_TexEnvSrc(henv, C3D_Both, GPU_TEXTURE0, GPU_PRIMARY_COLOR, 0);
+	}
 
 	// Arbres : un dessin par arbre, avec un léger balancement
 	for (int t = 0; t < NB_TREES; t++)
