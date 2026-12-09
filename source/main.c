@@ -436,7 +436,6 @@ static float sunElev = 0.0f;   // hauteur du soleil, -1..1
 static float sunPos[3], moonPos[3];   // positions (vue) du soleil et de la lune
 static float starYaw = 0.0f;
 
-static float clamp01(float x) { return x < 0 ? 0 : (x > 1 ? 1 : x); }
 
 static u32 abgr(float r, float g, float b, float a)
 {
