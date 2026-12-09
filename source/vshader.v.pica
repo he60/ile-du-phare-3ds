@@ -3,6 +3,7 @@
 ; Uniforms
 .fvec projection[4], modelView[4]
 .fvec lightVec, lightHalfVec, lightClr, ambClr, material[4]
+.fvec swayU, swayAmp
 .alias mat_amb material[0]
 .alias mat_dif material[1]
 .alias mat_spe material[2]
@@ -22,11 +23,16 @@
 .alias inpos v0
 .alias intex v1
 .alias innrm v2
+.alias insway v3
 
 .proc main
 	; Force the w component of inpos to be 1.0
 	mov r0.xyz, inpos
 	mov r0.w,   ones
+	; Balancement des arbres : insway = w*(cos phi, sin phi), swayU = (sin t, cos t) -> w*sin(t+phi)
+	mov r4, insway
+	dp3 r3.x, swayU, r4
+	mad r0, r3.xxxx, swayAmp, r0
 
 	; r1 = modelView * inpos
 	dp4 r1.x, modelView[0], r0
@@ -85,6 +91,8 @@
 	; We're finished
 	end
 .end
+
+
 
 
 

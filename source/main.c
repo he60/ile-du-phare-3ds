@@ -1,237 +1,361 @@
 ﻿#include <3ds.h>
 #include <citro3d.h>
-#include <tex3ds.h>
 #include <string.h>
-#include "vshader_shbin.h"
 #include <stdio.h>
-
-#define CLEAR_COLOR 0xE8925AFF
+#include <math.h>
+#include "vshader_shbin.h"
 
 #define DISPLAY_TRANSFER_FLAGS \
 	(GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) | \
 	GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB8) | \
 	GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO))
 
-typedef struct { float position[3]; float texcoord[2]; float normal[3]; } vertex;
-#include <math.h>
+// position, texcoord (u = colonne de la palette), normale, sway (poids du balancement : w*cos(phase), w*sin(phase))
+typedef struct { float position[3]; float texcoord[2]; float normal[3]; float sway[2]; } vertex;
 
-#define ILE_SEGMENTS 24
-#define RINGS        6
-#define ILE_VERTS    (ILE_SEGMENTS * 3 * 2 * RINGS)
+// Colonnes de la texture-palette 16x8
+enum { C_GRASS, C_GRASS2, C_FOL_D, C_FOL_L, C_ROCK, C_TRUNK, C_SAND, C_SKIN, C_RED, C_WHITE, C_BLUE };
+
+static float clamp01(float x) { return x < 0 ? 0 : (x > 1 ? 1 : x); }
+static float smooth01(float x) { x = clamp01(x); return x * x * (3.0f - 2.0f * x); }
+
+static void normalize3(float* v)
+{
+	float l = sqrtf(v[0]*v[0] + v[1]*v[1] + v[2]*v[2]);
+	if (l < 1e-6f) return;
+	v[0] /= l; v[1] /= l; v[2] /= l;
+}
+
+static u32 rng_state = 12345;
+static float frand(void)
+{
+	rng_state = rng_state * 1664525u + 1013904223u;
+	return (rng_state >> 8) / 16777216.0f;
+}
+
+static void set_uv(vertex* v, int col)
+{
+	v->texcoord[0] = (col + 0.5f) / 16.0f;
+	v->texcoord[1] = 0.5f;
+}
+
+// Triangle plat (normale de face, orientée à l'opposé du point ctr)
+static void flat_tri(vertex* o, const float* p0, const float* p1, const float* p2, int col, const float* ctr)
+{
+	float u[3] = { p1[0]-p0[0], p1[1]-p0[1], p1[2]-p0[2] };
+	float v[3] = { p2[0]-p0[0], p2[1]-p0[1], p2[2]-p0[2] };
+	float n[3] = { u[1]*v[2]-u[2]*v[1], u[2]*v[0]-u[0]*v[2], u[0]*v[1]-u[1]*v[0] };
+	normalize3(n);
+	float c[3] = { (p0[0]+p1[0]+p2[0])/3 - ctr[0], (p0[1]+p1[1]+p2[1])/3 - ctr[1], (p0[2]+p1[2]+p2[2])/3 - ctr[2] };
+	if (n[0]*c[0] + n[1]*c[1] + n[2]*c[2] < 0) { n[0] = -n[0]; n[1] = -n[1]; n[2] = -n[2]; }
+	const float* P[3] = { p0, p1, p2 };
+	for (int q = 0; q < 3; q++)
+	{
+		o[q].position[0] = P[q][0]; o[q].position[1] = P[q][1]; o[q].position[2] = P[q][2];
+		set_uv(&o[q], col);
+		o[q].normal[0] = n[0]; o[q].normal[1] = n[1]; o[q].normal[2] = n[2];
+		o[q].sway[0] = 0; o[q].sway[1] = 0;
+	}
+}
+
+// ======================= TERRAIN =======================
+#define ISLE_R        3.2f      // rayon moyen de l'île
+#define ISLE_DEPTH    2.3f      // profondeur de la pointe de rocher
+#define ILE_SEGMENTS  64
+#define RINGS         20
+#define ILE_VERTS     (ILE_SEGMENTS * (6 * RINGS + 6))
 
 static vertex ile[ILE_VERTS];
+static float  rtab[ILE_SEGMENTS];
 
-static void set_vertex(vertex* v, float x, float y, float z,
-                       float nx, float ny, float nz)
+// Rayon du bord à l'angle numéro i (contour irrégulier mais lisse)
+static float rayon_calc(int i)
 {
-    v->position[0] = x;  v->position[1] = y;  v->position[2] = z;
-
-    // Faces vers le haut -> moitié verte (u=0.25), les autres -> moitié roche (u=0.75)
-    v->texcoord[0] = (ny > 0.5f) ? 0.125f : 0.75f;
-    v->texcoord[1] = 0.5f;
-
-    v->normal[0] = nx;   v->normal[1] = ny;   v->normal[2] = nz;
+	float a = i * 2.0f * M_PI / ILE_SEGMENTS;
+	return ISLE_R * (0.86f + 0.09f * sinf(3.0f * a + 1.0f) + 0.05f * sinf(5.0f * a) + 0.04f * sinf(9.0f * a + 2.0f));
 }
+static float rayon(int i) { return rtab[i % ILE_SEGMENTS]; }
 
-// Rayon du bord à l'angle numéro i (varie un peu pour un contour irrégulier)
-static float rayon(int i)
-{
-    float a = i * 2.0f * M_PI / ILE_SEGMENTS;   // contour irrégulier mais lisse
-    return 0.85f + 0.10f * sinf(3.0f * a + 1.0f) + 0.05f * sinf(5.0f * a);
-}
-
-// Hauteur du terrain au point (x,z). R = rayon du bord dans cette direction.
-// (1 - t²) fait redescendre le terrain à 0 sur le bord ; le sin*cos ajoute des bosses.
+// Hauteur du terrain : plateau vallonné qui redescend en plage jusqu'à 0 sur le bord
 static float hgt(float x, float z, float R)
 {
-    float t2 = (x * x + z * z) / (R * R);
-    if (t2 > 1.0f) t2 = 1.0f;
-    return (1.0f - t2) * (0.30f + 0.22f * sinf(3.0f * x + 0.5f) * cosf(2.5f * z));
+	float t = sqrtf(x * x + z * z) / R;
+	if (t > 1.0f) t = 1.0f;
+	float f = 1.0f - smooth01((t - 0.5f) / 0.5f);
+	float hills = 0.30f
+		+ 0.12f * sinf(1.1f * x + 0.5f) * cosf(0.9f * z)
+		+ 0.08f * sinf(2.3f * x + 1.0f) * sinf(2.1f * z - 0.7f)
+		+ 0.05f * sinf(4.1f * x) * cosf(3.7f * z);
+	return f * hills;
 }
 
-// Point du dessus : angle numéro i, anneau numéro k (0 = centre, RINGS = bord)
+static float ground_exact(float x, float z)
+{
+	float a = atan2f(z, x);
+	if (a < 0) a += 2.0f * M_PI;
+	float f = a * ILE_SEGMENTS / (2.0f * M_PI);
+	int i = (int)f;
+	float t = f - i;
+	float R = rayon(i) * (1.0f - t) + rayon(i + 1) * t;
+	return hgt(x, z, R);
+}
+
+// Table de hauteurs (lecture rapide pour joueur, arbres, ombres)
+#define HM_CELL 0.05f
+#define HM_N    145
+#define HM_ORG  (-3.6f)
+static float hmap[HM_N * HM_N];
+
+static void build_hmap(void)
+{
+	for (int j = 0; j < HM_N; j++)
+		for (int i = 0; i < HM_N; i++)
+			hmap[j * HM_N + i] = ground_exact(HM_ORG + i * HM_CELL, HM_ORG + j * HM_CELL);
+}
+
+static float ground(float x, float z)
+{
+	float fx = (x - HM_ORG) / HM_CELL, fz = (z - HM_ORG) / HM_CELL;
+	if (fx < 0 || fz < 0 || fx >= HM_N - 1 || fz >= HM_N - 1) return 0.0f;
+	int ix = (int)fx, iz = (int)fz;
+	float tx = fx - ix, tz = fz - iz;
+	const float* h = &hmap[iz * HM_N + ix];
+	float a = h[0] * (1 - tx) + h[1] * tx;
+	float b = h[HM_N] * (1 - tx) + h[HM_N + 1] * tx;
+	return a * (1 - tz) + b * tz;
+}
+
+static bool walkable(float x, float z) { return ground(x, z) > 0.03f; }
+
 static void top_vertex(vertex* v, int i, int k)
 {
-    float a = i * 2.0f * M_PI / ILE_SEGMENTS;
-    float R = rayon(i);
-    float r = R * (float)k / RINGS;
-    float x = cosf(a) * r, z = sinf(a) * r;
-    float y = hgt(x, z, R);
+	float a = i * 2.0f * M_PI / ILE_SEGMENTS;
+	float R = rayon(i);
+	float r = R * (float)k / RINGS;
+	float x = cosf(a) * r, z = sinf(a) * r;
+	float y = hgt(x, z, R);
+	float e = 0.03f;
+	float dx = (hgt(x + e, z, R) - hgt(x - e, z, R)) / (2.0f * e);
+	float dz = (hgt(x, z + e, R) - hgt(x, z - e, R)) / (2.0f * e);
+	float len = sqrtf(dx * dx + 1.0f + dz * dz);
+	v->position[0] = x; v->position[1] = y; v->position[2] = z;
+	v->normal[0] = -dx / len; v->normal[1] = 1.0f / len; v->normal[2] = -dz / len;
+	v->sway[0] = 0; v->sway[1] = 0;
+}
 
-    // Normale = pente du terrain, mesurée en comparant les hauteurs voisines
-    float e  = 0.02f;
-    float dx = (hgt(x + e, z, R) - hgt(x - e, z, R)) / (2.0f * e);
-    float dz = (hgt(x, z + e, R) - hgt(x, z - e, R)) / (2.0f * e);
-    float len = sqrtf(dx * dx + 1.0f + dz * dz);
+// Triangle du dessus : une seule couleur par triangle (sable / herbe / roche selon pente et hauteur)
+static void top_tri(int* n, int i0, int k0, int i1, int k1, int i2, int k2)
+{
+	vertex t[3];
+	top_vertex(&t[0], i0, k0); top_vertex(&t[1], i1, k1); top_vertex(&t[2], i2, k2);
+	float y  = (t[0].position[1] + t[1].position[1] + t[2].position[1]) / 3.0f;
+	float ny = (t[0].normal[1] + t[1].normal[1] + t[2].normal[1]) / 3.0f;
+	int col = ny < 0.90f ? C_ROCK : (y < 0.09f ? C_SAND : (y > 0.30f ? C_GRASS2 : C_GRASS));
+	for (int q = 0; q < 3; q++) { set_uv(&t[q], col); ile[(*n)++] = t[q]; }
+}
 
-    set_vertex(v, x, y, z, -dx / len, 1.0f / len, -dz / len);
+static void mid_pos(int i, float* p)
+{
+	float a = i * 2.0f * M_PI / ILE_SEGMENTS;
+	float r = 0.55f * rayon(i) * (0.92f + 0.08f * sinf(i * 1.9f));
+	p[0] = cosf(a) * r;
+	p[1] = -0.9f - 0.18f * sinf(i * 2.7f);
+	p[2] = sinf(a) * r;
 }
 
 static void build_island(void)
 {
-    const float profondeur = -1.2f;  // pointe du rocher
-    int n = 0;
+	int n = 0;
+	const float apex[3] = { 0.0f, -ISLE_DEPTH, 0.0f };
+	const float ctr[3]  = { 0.0f, -0.8f, 0.0f };
+	for (int i = 0; i < ILE_SEGMENTS; i++)
+	{
+		int j = (i + 1) % ILE_SEGMENTS;
 
-    for (int i = 0; i < ILE_SEGMENTS; i++)
-    {
-        int j = (i + 1) % ILE_SEGMENTS;
+		top_tri(&n, i, 0, i, 1, j, 1);
+		for (int k = 1; k < RINGS; k++)
+		{
+			top_tri(&n, i, k, i, k + 1, j, k + 1);
+			top_tri(&n, i, k, j, k + 1, j, k);
+		}
 
-        // Centre : un éventail de triangles
-        top_vertex(&ile[n++], i, 0);
-        top_vertex(&ile[n++], i, 1);
-        top_vertex(&ile[n++], j, 1);
-
-        // Anneaux : chaque case = 2 triangles
-        for (int k = 1; k < RINGS; k++)
-        {
-            top_vertex(&ile[n++], i, k);
-            top_vertex(&ile[n++], i, k + 1);
-            top_vertex(&ile[n++], j, k + 1);
-
-            top_vertex(&ile[n++], i, k);
-            top_vertex(&ile[n++], j, k + 1);
-            top_vertex(&ile[n++], j, k);
-        }
-
-        // Dessous : pointe + 2 points du bord
-        vertex a, b;
-        top_vertex(&a, i, RINGS);
-        top_vertex(&b, j, RINGS);
-        float cx = (a.position[0] + b.position[0]) * 0.5f;
-        float cz = (a.position[2] + b.position[2]) * 0.5f;
-        float len = sqrtf(cx * cx + 0.16f + cz * cz);
-        float nx = cx / len, ny = -0.4f / len, nz = cz / len;
-
-        set_vertex(&ile[n++], 0.0f, profondeur, 0.0f, nx, ny, nz);
-        set_vertex(&ile[n++], b.position[0], 0.0f, b.position[2], nx, ny, nz);
-        set_vertex(&ile[n++], a.position[0], 0.0f, a.position[2], nx, ny, nz);
-    }
+		// Dessous : rocher à facettes (bord -> anneau intermédiaire -> pointe)
+		vertex ra, rb;
+		top_vertex(&ra, i, RINGS); top_vertex(&rb, j, RINGS);
+		float ma[3], mb[3];
+		mid_pos(i, ma); mid_pos(j, mb);
+		flat_tri(&ile[n], ra.position, rb.position, mb, C_ROCK, ctr);   n += 3;
+		flat_tri(&ile[n], ra.position, mb, ma, C_ROCK, ctr);            n += 3;
+		flat_tri(&ile[n], ma, mb, apex, C_ROCK, ctr);                   n += 3;
+	}
 }
+
+// ======================= ARBRES (statiques, balancement dans le shader) =======================
 #define TREE_SIDES 6
 #define TREE_VERTS (24 + 2 * TREE_SIDES * 3)
-#define NB_TREES   5
+#define NB_TREES   64
 
-static vertex tree[TREE_VERTS];
+typedef struct { float x, y, z, s, ph; int fol; } TreeInst;
+static TreeInst tinst[NB_TREES];
+static int n_trees = 0;
+static vertex trees[NB_TREES * TREE_VERTS];
 
-static const float tree_pos[NB_TREES][2] =
+static void tv(vertex* v, const TreeInst* T, float lx, float ly, float lz, float nx, float ny, float nz, int col)
 {
-    { 0.35f, 0.20f }, { -0.40f, 0.30f }, { 0.10f, -0.50f },
-    { -0.25f, -0.35f }, { 0.50f, -0.20f },
-};
-
-static void tv(vertex* v, float x, float y, float z,
-               float nx, float ny, float nz, float u)
-{
-    v->position[0] = x;  v->position[1] = y;  v->position[2] = z;
-    v->texcoord[0] = u;  v->texcoord[1] = 0.5f;
-    v->normal[0] = nx;   v->normal[1] = ny;   v->normal[2] = nz;
+	v->position[0] = T->x + lx * T->s;
+	v->position[1] = T->y + ly * T->s;
+	v->position[2] = T->z + lz * T->s;
+	set_uv(v, col);
+	v->normal[0] = nx; v->normal[1] = ny; v->normal[2] = nz;
+	float w = ly / 0.45f; w = w * w;
+	v->sway[0] = w * cosf(T->ph);
+	v->sway[1] = w * sinf(T->ph);
 }
 
-// Tronc : prisme à 4 côtés (marron)
-static int add_trunk(int n)
+static int add_trunk(vertex* o, int n, const TreeInst* T)
 {
-    const float r = 0.035f, h = 0.12f;
-    for (int i = 0; i < 4; i++)
-    {
-        float a0 = i * M_PI / 2.0f, a1 = (i + 1) * M_PI / 2.0f;
-        float am = (a0 + a1) * 0.5f;
-        float nx = cosf(am), nz = sinf(am);
-        float x0 = cosf(a0) * r, z0 = sinf(a0) * r;
-        float x1 = cosf(a1) * r, z1 = sinf(a1) * r;
-        tv(&tree[n++], x0, 0, z0, nx, 0, nz, 0.75f);
-        tv(&tree[n++], x1, 0, z1, nx, 0, nz, 0.75f);
-        tv(&tree[n++], x1, h, z1, nx, 0, nz, 0.75f);
-        tv(&tree[n++], x0, 0, z0, nx, 0, nz, 0.75f);
-        tv(&tree[n++], x1, h, z1, nx, 0, nz, 0.75f);
-        tv(&tree[n++], x0, h, z0, nx, 0, nz, 0.75f);
-    }
-    return n;
-}
-
-// Cône de feuillage (vert foncé)
-static int add_cone(int n, float r, float y0, float y1)
-{
-    float H = y1 - y0;
-    float len = sqrtf(H * H + r * r);
-    for (int i = 0; i < TREE_SIDES; i++)
-    {
-        float a0 = i * 2.0f * M_PI / TREE_SIDES;
-        float a1 = (i + 1) * 2.0f * M_PI / TREE_SIDES;
-        float am = (a0 + a1) * 0.5f;
-        float nx = cosf(am) * H / len, ny = r / len, nz = sinf(am) * H / len;
-        tv(&tree[n++], cosf(a0) * r, y0, sinf(a0) * r, nx, ny, nz, 0.375f);
-        tv(&tree[n++], cosf(a1) * r, y0, sinf(a1) * r, nx, ny, nz, 0.375f);
-        tv(&tree[n++], 0.0f,         y1, 0.0f,         nx, ny, nz, 0.375f);
-    }
-    return n;
-}
-
-static void build_trees(void)
-{
-    int n = add_trunk(0);
-    n = add_cone(n, 0.15f, 0.08f, 0.30f);
-    n = add_cone(n, 0.11f, 0.22f, 0.45f);
-}
-
-// Hauteur du sol de l'île au point (x,z), pour poser les arbres dessus
-static float ground(float x, float z)
-{
-    float a = atan2f(z, x);
-    if (a < 0) a += 2.0f * M_PI;
-    float f = a * ILE_SEGMENTS / (2.0f * M_PI);
-    int i = (int)f;
-    float t = f - i;
-    float R = rayon(i % ILE_SEGMENTS) * (1.0f - t) + rayon((i + 1) % ILE_SEGMENTS) * t;
-    return hgt(x, z, R);
-}
-
-static DVLB_s* vshader_dvlb;
-static shaderProgram_s program;
-static int uLoc_projection, uLoc_modelView;
-static int uLoc_lightVec, uLoc_lightHalfVec, uLoc_lightClr, uLoc_ambClr, uLoc_material;
-static C3D_Mtx projection;
-static C3D_Mtx material =
-{
+	const float r = 0.035f, h = 0.12f;
+	for (int i = 0; i < 4; i++)
 	{
-	{ { 1.0f, 1.0f, 1.0f, 1.0f } },    // Ambient (couleur et alpha viennent de ambClr)
-	{ { 0.0f, 0.60f, 0.60f, 0.60f } }, // Diffuse
-	{ { 0.0f, 0.05f, 0.05f, 0.05f } }, // Specular (quasi nul : herbe et roche ne brillent pas)
-	{ { 0.0f, 0.0f, 0.0f, 0.0f } },   // Emission
+		float a0 = i * M_PI / 2.0f, a1 = (i + 1) * M_PI / 2.0f, am = (a0 + a1) * 0.5f;
+		float nx = cosf(am), nz = sinf(am);
+		float x0 = cosf(a0) * r, z0 = sinf(a0) * r, x1 = cosf(a1) * r, z1 = sinf(a1) * r;
+		tv(&o[n++], T, x0, 0, z0, nx, 0, nz, C_TRUNK);
+		tv(&o[n++], T, x1, 0, z1, nx, 0, nz, C_TRUNK);
+		tv(&o[n++], T, x1, h, z1, nx, 0, nz, C_TRUNK);
+		tv(&o[n++], T, x0, 0, z0, nx, 0, nz, C_TRUNK);
+		tv(&o[n++], T, x1, h, z1, nx, 0, nz, C_TRUNK);
+		tv(&o[n++], T, x0, h, z0, nx, 0, nz, C_TRUNK);
 	}
-};
+	return n;
+}
 
-static void* vbo_data;
-static C3D_Tex kitten_tex;
-static float angleX = 0.0, angleY = 0.0;
-static float dt = 1.0f / 60.0f;   // durée de la dernière frame (secondes)
-
-// Texture 8x8 : gauche = herbe, droite = roche
-static bool makeTexture(C3D_Tex* tex)
+static int add_cone(vertex* o, int n, const TreeInst* T, float r, float y0, float y1)
 {
-	if (!C3D_TexInit(tex, 8, 8, GPU_RGBA8))
-		return false;
-
-	u32* pixels = (u32*)tex->data;
-	for (int y = 0; y < 8; y++)
+	float H = y1 - y0, len = sqrtf(H * H + r * r);
+	for (int i = 0; i < TREE_SIDES; i++)
 	{
+		float a0 = i * 2.0f * M_PI / TREE_SIDES, a1 = (i + 1) * 2.0f * M_PI / TREE_SIDES, am = (a0 + a1) * 0.5f;
+		float nx = cosf(am) * H / len, ny = r / len, nz = sinf(am) * H / len;
+		tv(&o[n++], T, cosf(a0) * r, y0, sinf(a0) * r, nx, ny, nz, T->fol);
+		tv(&o[n++], T, cosf(a1) * r, y0, sinf(a1) * r, nx, ny, nz, T->fol);
+		tv(&o[n++], T, 0.0f,         y1, 0.0f,         nx, ny, nz, T->fol);
+	}
+	return n;
+}
+
+static void place_trees(void)
+{
+	n_trees = 0;
+	for (int tries = 0; tries < 6000 && n_trees < NB_TREES; tries++)
+	{
+		float a = frand() * 2.0f * M_PI, r = sqrtf(frand()) * ISLE_R * 0.85f;
+		float x = cosf(a) * r, z = sinf(a) * r, y = ground(x, z);
+		if (y < 0.13f) continue;
+		if (x * x + z * z < 0.6f * 0.6f) continue;   // le point de départ reste dégagé
+		float slope = fabsf(ground(x + 0.1f, z) - y) + fabsf(ground(x, z + 0.1f) - y);
+		if (slope > 0.07f) continue;
+		bool ok = true;
+		for (int k = 0; k < n_trees; k++)
+		{
+			float dx = tinst[k].x - x, dz = tinst[k].z - z;
+			if (dx * dx + dz * dz < 0.30f * 0.30f) { ok = false; break; }
+		}
+		if (!ok) continue;
+		TreeInst* T = &tinst[n_trees++];
+		T->x = x; T->y = y - 0.02f; T->z = z;
+		T->s = 0.8f + 0.6f * frand();
+		T->ph = frand() * 2.0f * M_PI;
+		T->fol = frand() < 0.5f ? C_FOL_D : C_FOL_L;
+	}
+	for (int t = 0; t < n_trees; t++)
+	{
+		vertex* o = &trees[t * TREE_VERTS];
+		int n = add_trunk(o, 0, &tinst[t]);
+		n = add_cone(o, n, &tinst[t], 0.15f, 0.08f, 0.30f);
+		n = add_cone(o, n, &tinst[t], 0.11f, 0.22f, 0.45f);
+	}
+}
+
+// ======================= PERSONNAGE =======================
+#define PLAYER_MAX 256
+static vertex player[PLAYER_MAX];
+static int n_player = 0;
+
+// Tronc de cône à 6 côtés (axe Y, origine aux pieds)
+static void add_frustum(float y0, float y1, float r0, float r1, int col, bool capTop)
+{
+	const int S = 6;
+	float H = y1 - y0, len = sqrtf(H * H + (r0 - r1) * (r0 - r1));
+	const float ctr[3] = { 0, (y0 + y1) * 0.5f, 0 };
+	for (int i = 0; i < S; i++)
+	{
+		float a0 = i * 2.0f * M_PI / S, a1 = (i + 1) * 2.0f * M_PI / S;
+		float p00[3] = { cosf(a0) * r0, y0, sinf(a0) * r0 }, p10[3] = { cosf(a1) * r0, y0, sinf(a1) * r0 };
+		float p01[3] = { cosf(a0) * r1, y1, sinf(a0) * r1 }, p11[3] = { cosf(a1) * r1, y1, sinf(a1) * r1 };
+		(void)len;
+		flat_tri(&player[n_player], p00, p10, p11, col, ctr); n_player += 3;
+		flat_tri(&player[n_player], p00, p11, p01, col, ctr); n_player += 3;
+		if (capTop)
+		{
+			float c[3] = { 0, y1, 0 };
+			flat_tri(&player[n_player], c, p01, p11, col, ctr); n_player += 3;
+		}
+	}
+}
+
+static void build_player(void)
+{
+	n_player = 0;
+	add_frustum(0.00f, 0.05f, 0.035f, 0.035f, C_BLUE, false);   // jambes
+	add_frustum(0.05f, 0.13f, 0.055f, 0.040f, C_RED,  true);    // corps
+	add_frustum(0.13f, 0.16f, 0.038f, 0.032f, C_SKIN, false);   // tête
+	add_frustum(0.16f, 0.24f, 0.045f, 0.000f, C_BLUE, false);   // chapeau
+	add_frustum(0.155f, 0.162f, 0.065f, 0.060f, C_WHITE, true); // bord du chapeau
+	// nez : petite pyramide vers l'avant (-z)
+	const float ctr[3] = { 0, 0.145f, 0 };
+	float tip[3] = { 0, 0.143f, -0.060f };
+	float b0[3] = { -0.012f, 0.135f, -0.030f }, b1[3] = { 0.012f, 0.135f, -0.030f };
+	float b2[3] = { 0.012f, 0.153f, -0.030f }, b3[3] = { -0.012f, 0.153f, -0.030f };
+	flat_tri(&player[n_player], tip, b0, b1, C_SKIN, ctr); n_player += 3;
+	flat_tri(&player[n_player], tip, b1, b2, C_SKIN, ctr); n_player += 3;
+	flat_tri(&player[n_player], tip, b2, b3, C_SKIN, ctr); n_player += 3;
+	flat_tri(&player[n_player], tip, b3, b0, C_SKIN, ctr); n_player += 3;
+}
+
+// ======================= TEXTURE PALETTE =======================
+static C3D_Tex pal_tex;
+static u8 morton8[64];
+
+static void initMorton(void)
+{
+	for (int y = 0; y < 8; y++)
 		for (int x = 0; x < 8; x++)
 		{
-			// Le GPU range les pixels en "Z-order" : on entrelace les bits de x et y
 			int idx = 0;
 			for (int b = 0; b < 3; b++)
 				idx |= (((x >> b) & 1) << (2 * b)) | (((y >> b) & 1) << (2 * b + 1));
-
-			// Format 0xRRGGBBAA
-			pixels[idx] = (x < 2) ? 0x5AA83CFF    // vert herbe
-			            : (x < 4) ? 0x2E7A3AFF    // vert foncé (feuillage)
-			                      : 0x6B5A4AFF;   // marron roche / tronc
+			morton8[y * 8 + x] = idx;
 		}
-	}
+}
+
+// 16x8 : chaque colonne est une couleur (les lignes sont identiques)
+static bool makeTexture(C3D_Tex* tex)
+{
+	if (!C3D_TexInit(tex, 16, 8, GPU_RGBA8))
+		return false;
+	static const u32 pal[16] = {
+		0x5AA83CFF, 0x4E9A36FF, 0x2E7A3AFF, 0x3E9A48FF, 0x6B5A4AFF, 0x5B4030FF, 0xE0CC8AFF, 0xF0C8A0FF,
+		0xC84030FF, 0xEEEEEEFF, 0x3050A0FF, 0x808080FF, 0x808080FF, 0x808080FF, 0x808080FF, 0x808080FF };
+	u32* px = (u32*)tex->data;
+	for (int y = 0; y < 8; y++)
+		for (int x = 0; x < 16; x++)
+			px[(x / 8) * 64 + morton8[(y & 7) * 8 + (x & 7)]] = pal[x];
 	GSPGPU_FlushDataCache(tex->data, tex->size);
 	return true;
 }
 
-// ---------- Ciel : palette dépendant de l'heure ----------
+// ======================= CIEL : palette selon l'heure =======================
 static C3D_Tex sky_tex;
 
 // c[0..2] horizon, c[3..5] milieu, c[6..8] zénith (0-255), c[9..11] ambiant, c[12..14] lumière (0-1)
@@ -255,21 +379,16 @@ static const SkyKey sky_keys[] =
 static float cur[15];          // palette interpolée pour l'heure courante
 static u32   clearColor = 0;   // = couleur de l'horizon
 
-static float clamp01(float x) { return x < 0 ? 0 : (x > 1 ? 1 : x); }
-
 static void sample_sky(float tod)
 {
 	int i = 0;
 	while (i < NB_KEYS - 2 && tod >= sky_keys[i + 1].t) i++;
-	float s = (tod - sky_keys[i].t) / (sky_keys[i + 1].t - sky_keys[i].t);
-	s = clamp01(s);
-	s = s * s * (3.0f - 2.0f * s);   // smoothstep
+	float s = smooth01((tod - sky_keys[i].t) / (sky_keys[i + 1].t - sky_keys[i].t));
 	for (int k = 0; k < 15; k++)
 		cur[k] = sky_keys[i].c[k] + (sky_keys[i + 1].c[k] - sky_keys[i].c[k]) * s;
 	clearColor = ((u32)cur[0] << 24) | ((u32)cur[1] << 16) | ((u32)cur[2] << 8) | 0xFF;
 }
 
-// Couleur du dégradé : t = 0 à l'horizon, t = 1 au zénith
 static u32 sky_color(float t)
 {
 	float c[3];
@@ -279,20 +398,6 @@ static u32 sky_color(float t)
 		else           { float s = (t - 0.45f) / 0.55f;  c[k] = cur[3 + k] + (cur[6 + k] - cur[3 + k]) * s; }
 	}
 	return ((u32)c[0] << 24) | ((u32)c[1] << 16) | ((u32)c[2] << 8) | 0xFF;
-}
-
-static u8 morton8[64];   // index Z-order d'un pixel (x,y) dans une tuile 8x8
-
-static void initMorton(void)
-{
-	for (int y = 0; y < 8; y++)
-		for (int x = 0; x < 8; x++)
-		{
-			int idx = 0;
-			for (int b = 0; b < 3; b++)
-				idx |= (((x >> b) & 1) << (2 * b)) | (((y >> b) & 1) << (2 * b + 1));
-			morton8[y * 8 + x] = idx;
-		}
 }
 
 // Texture 8x64 : une colonne de 64 couleurs, réécrite à chaque frame selon l'heure
@@ -318,7 +423,7 @@ static bool makeSkyTexture(C3D_Tex* tex)
 
 // ---------- Dôme de ciel, soleil / lune, étoiles ----------
 #define DOME_SEG   24
-#define DOME_RINGS 8
+#define DOME_RINGS 10
 #define DOME_VERTS (DOME_SEG * DOME_RINGS * 6)
 #define DOME_R     100.0f
 #define SUN_VERTS  6
@@ -326,15 +431,13 @@ static bool makeSkyTexture(C3D_Tex* tex)
 #define STAR_VERTS (NB_STARS * 6)
 
 static vertex dome[DOME_VERTS];
-static vertex sun[SUN_VERTS];      // carré centré sur l'origine, déplacé par une matrice
+static vertex sun[SUN_VERTS];      // carré centré sur l'origine
 static vertex stars[STAR_VERTS];
-static vertex shq[6];              // carré horizontal (plan XZ) pour les ombres des arbres
 static C3D_Tex sun_tex;
 
-// Point du dôme : angle i, anneau k (0 = un peu sous l'horizon, DOME_RINGS = zénith)
 static void dome_vertex(vertex* v, int i, int k)
 {
-	const float lat0 = -0.15f, lat1 = 1.5707963f;   // radians
+	const float lat0 = -1.1f, lat1 = 1.5707963f;   // radians
 	float lat = lat0 + (lat1 - lat0) * (float)k / DOME_RINGS;
 	float a = i * 2.0f * M_PI / DOME_SEG;
 	float x = cosf(lat) * cosf(a), y = sinf(lat), z = cosf(lat) * sinf(a);
@@ -343,13 +446,6 @@ static void dome_vertex(vertex* v, int i, int k)
 	v->texcoord[0] = 0.5f;
 	v->texcoord[1] = 1.0f - powf(e, 0.55f);   // v=1 : horizon, v=0 : zénith (texture à l'envers)
 	v->normal[0] = -x; v->normal[1] = -y; v->normal[2] = -z;
-}
-
-static u32 rng_state = 12345;
-static float frand(void)
-{
-	rng_state = rng_state * 1664525u + 1013904223u;
-	return (rng_state >> 8) / 16777216.0f;
 }
 
 static void build_sky(void)
@@ -369,7 +465,6 @@ static void build_sky(void)
 		}
 	}
 
-	// Soleil / lune : carré centré sur l'origine (u,v de 0 à 1)
 	const float S = 14.0f;
 	const float q[6][4] = { {-1,-1,0,1}, {1,-1,1,1}, {1,1,1,0}, {-1,-1,0,1}, {1,1,1,0}, {-1,1,0,0} };
 	for (int i = 0; i < 6; i++)
@@ -382,18 +477,6 @@ static void build_sky(void)
 		sun[i].normal[0] = 0; sun[i].normal[1] = 0; sun[i].normal[2] = 1;
 	}
 
-	// Carré d'ombre : plan XZ, de -1 à 1
-	for (int i = 0; i < 6; i++)
-	{
-		shq[i].position[0] = q[i][0];
-		shq[i].position[1] = 0.0f;
-		shq[i].position[2] = q[i][1];
-		shq[i].texcoord[0] = q[i][2];
-		shq[i].texcoord[1] = q[i][3];
-		shq[i].normal[0] = 0; shq[i].normal[1] = 1; shq[i].normal[2] = 0;
-	}
-
-	// Étoiles : petits carrés sur le dôme, au-dessus de l'horizon
 	n = 0;
 	for (int s = 0; s < NB_STARS; s++)
 	{
@@ -401,11 +484,10 @@ static void build_sky(void)
 		float y = 0.04f + 0.96f * frand();
 		float r = sqrtf(1.0f - y * y);
 		float dx = r * cosf(a), dy = y, dz = r * sinf(a);
-		// base du plan perpendiculaire à la direction
-		float rx = -dz, rz = dx;                 // right = cross(up, d), normalisé
+		float rx = -dz, rz = dx;
 		float rl = sqrtf(rx * rx + rz * rz);
 		rx /= rl; rz /= rl;
-		float ux = dy * rz, uy = dz * rx - dx * rz, uz = -dy * rx;   // up2 = cross(d, right)
+		float ux = dy * rz, uy = dz * rx - dx * rz, uz = -dy * rx;
 		float size = 0.35f + 0.5f * frand() * frand();
 		for (int c = 0; c < 6; c++)
 		{
@@ -420,7 +502,7 @@ static void build_sky(void)
 	}
 }
 
-// Texture 32x32 : disque lumineux avec halo (alpha qui décroît du centre vers le bord)
+// Texture 32x32 : disque lumineux avec halo (blanc, alpha décroissant)
 static bool makeSunTexture(C3D_Tex* tex)
 {
 	if (!C3D_TexInit(tex, 32, 32, GPU_RGBA8))
@@ -434,30 +516,101 @@ static bool makeSunTexture(C3D_Tex* tex)
 			float core = d < 0.30f ? 1.0f : 0.0f;
 			float halo = d < 1.0f ? (1.0f - d) * (1.0f - d) * 0.7f : 0.0f;
 			float a = core > halo ? core : halo;
-			u32 col = (255u << 24) | (255u << 16) | (255u << 8) | (u32)(a * 255);   // blanc : la couleur vient du TexEnv
+			u32 col = (255u << 24) | (255u << 16) | (255u << 8) | (u32)(a * 255);
 			pixels[((y / 8) * 4 + (x / 8)) * 64 + morton8[(y & 7) * 8 + (x & 7)]] = col;
 		}
 	GSPGPU_FlushDataCache(tex->data, tex->size);
 	return true;
 }
 
-// ---------- Temps ----------
-#define DAY_LENGTH 120.0f      // secondes pour un jour complet
-static float tod = 0.75f;      // heure du jour (0..1), on démarre au coucher du soleil
-static bool  paused = false;
-static float sunElev = 0.0f;   // hauteur du soleil, -1..1
-static float sunPos[3], moonPos[3];   // positions (vue) du soleil et de la lune
-static float starYaw = 0.0f;
+// ======================= OMBRES (maillage qui épouse le relief) =======================
+#define SH_G      4
+#define SH_VERTS  (SH_G * SH_G * 6)
+#define NB_SHADOWS (NB_TREES + 1)       // la dernière ombre est celle du joueur
 
+// ======================= DISPOSITION DU VBO =======================
+#define OFF_ILE     0
+#define OFF_TREES   (OFF_ILE + ILE_VERTS)
+#define OFF_PLAYER  (OFF_TREES + NB_TREES * TREE_VERTS)
+#define OFF_DOME    (OFF_PLAYER + PLAYER_MAX)
+#define OFF_SUN     (OFF_DOME + DOME_VERTS)
+#define OFF_STARS   (OFF_SUN + SUN_VERTS)
+#define OFF_SHADOW  (OFF_STARS + STAR_VERTS)
+#define VBO_VERTS   (OFF_SHADOW + NB_SHADOWS * SH_VERTS)
 
+static vertex* vbo;
 
-static void normalize3(float* v)
+// Remplit l'ombre numéro idx d'un objet de pied (px,pz) et de hauteur h
+static void fill_shadow(int idx, float px, float pz, float scale, float h, const float* Lw)
 {
-	float l = sqrtf(v[0]*v[0] + v[1]*v[1] + v[2]*v[2]);
-	v[0] /= l; v[1] /= l; v[2] /= l;
+	vertex* o = vbo + OFF_SHADOW + idx * SH_VERTS;
+	float hl = sqrtf(Lw[0] * Lw[0] + Lw[2] * Lw[2]);
+	float Ly = Lw[1] > 0.15f ? Lw[1] : 0.15f;
+	float len = h * hl / Ly;
+	if (len > 0.8f) len = 0.8f;
+	float dx = hl > 1e-4f ? -Lw[0] / hl : 0.0f, dz = hl > 1e-4f ? -Lw[2] / hl : 1.0f;
+	float cx = px + dx * len * 0.5f, cz = pz + dz * len * 0.5f;
+	float A = (len * 0.5f + 0.10f * scale) * 1.6f, B = 0.20f * scale;
+
+	vertex g[(SH_G + 1) * (SH_G + 1)];
+	for (int j = 0; j <= SH_G; j++)
+		for (int i = 0; i <= SH_G; i++)
+		{
+			float gu = -1.0f + 2.0f * i / SH_G, gv = -1.0f + 2.0f * j / SH_G;
+			vertex* v = &g[j * (SH_G + 1) + i];
+			v->position[0] = cx + dx * A * gu - dz * B * gv;
+			v->position[2] = cz + dz * A * gu + dx * B * gv;
+			v->position[1] = ground(v->position[0], v->position[2]) + 0.035f;
+			v->texcoord[0] = (gu + 1.0f) * 0.5f; v->texcoord[1] = (gv + 1.0f) * 0.5f;
+			v->normal[0] = 0; v->normal[1] = 1; v->normal[2] = 0;
+			v->sway[0] = 0; v->sway[1] = 0;
+		}
+	int n = 0;
+	for (int j = 0; j < SH_G; j++)
+		for (int i = 0; i < SH_G; i++)
+		{
+			const vertex *a = &g[j * (SH_G + 1) + i], *b = a + 1, *c = a + (SH_G + 1), *d = c + 1;
+			o[n++] = *a; o[n++] = *c; o[n++] = *d;
+			o[n++] = *a; o[n++] = *d; o[n++] = *b;
+		}
+	GSPGPU_FlushDataCache(o, SH_VERTS * sizeof(vertex));
 }
 
-// Met à jour palette, positions du soleil/lune, texture du ciel
+// ======================= SHADER / ÉTAT =======================
+static DVLB_s* vshader_dvlb;
+static shaderProgram_s program;
+static int uLoc_projection, uLoc_modelView;
+static int uLoc_lightVec, uLoc_lightHalfVec, uLoc_lightClr, uLoc_ambClr, uLoc_material;
+static int uLoc_swayU, uLoc_swayAmp;
+static C3D_Mtx projection;
+static C3D_Mtx material =
+{
+	{
+	{ { 1.0f, 1.0f, 1.0f, 1.0f } },    // Ambient (couleur et alpha viennent de ambClr)
+	{ { 0.0f, 0.60f, 0.60f, 0.60f } }, // Diffuse
+	{ { 0.0f, 0.05f, 0.05f, 0.05f } }, // Specular (quasi nul)
+	{ { 0.0f, 0.0f, 0.0f, 0.0f } },    // Emission
+	}
+};
+
+static float dt = 1.0f / 60.0f;   // durée de la dernière frame (secondes)
+
+// ---------- Temps ----------
+#define DAY_LENGTH 120.0f      // secondes pour un jour complet
+static float tod = 0.75f;      // heure du jour (0..1)
+static bool  paused = false;
+static float sunElev = 0.0f;   // hauteur du soleil, -1..1
+static float sunDir[3], moonDir[3];   // directions monde (normalisées)
+static float Lw[3] = { 0, 1, 0 };     // direction VERS la lumière (monde)
+static float starYaw = 0.0f, swayT = 0.0f;
+
+// ---------- Joueur et caméra ----------
+static float px = 0.0f, pz = 0.0f, py = 0.0f, pyaw = 0.0f, walkT = 0.0f;
+static float camYaw = 0.0f;
+#define CAM_PITCH 0.55f
+#define CAM_DIST  1.7f
+static C3D_Mtx camRot, camView;
+
 static void sceneUpdate(float speed)
 {
 	if (!paused)
@@ -467,26 +620,86 @@ static void sceneUpdate(float speed)
 	}
 	sample_sky(tod);
 	updateSkyTexture(&sky_tex);
+	swayT += dt * 1.6f;
 
 	float phi = 2.0f * M_PI * (tod - 0.25f);
 	float c = cosf(phi), s = sinf(phi);
 	sunElev = s;
-	const float R = 90.0f;
-	// projection sur le plan z = -R, pour que le disque garde une taille constante
-	sunPos[0]  =  c * 0.8f / 0.8f * R;  sunPos[1]  =  s * 0.6f / 0.8f * R;  sunPos[2]  = -R;
-	moonPos[0] = -c * 0.8f / 0.8f * R;  moonPos[1] = -s * 0.6f / 0.8f * R;  moonPos[2] = -R;
+	sunDir[0]  =  c; sunDir[1]  =  s; sunDir[2]  = -0.9f; normalize3(sunDir);
+	moonDir[0] = -c; moonDir[1] = -s; moonDir[2] = -0.9f; normalize3(moonDir);
 	starYaw = tod * 2.0f * M_PI * 0.5f;
+
+	// Lumière : bascule rapide soleil -> lune autour de l'horizon
+	float ws = smooth01((sunElev + 0.12f) / 0.24f), wm = 1.0f - ws;
+	for (int i = 0; i < 3; i++) Lw[i] = ws * sunDir[i] + wm * moonDir[i];
+	if (Lw[1] < 0.28f) Lw[1] = 0.28f;   // jamais de lumière rasante pile
+	normalize3(Lw);
 }
 
+static void gameUpdate(float ix, float iy, float camTurn, bool run)
+{
+	camYaw += camTurn * dt;
+
+	// Caméra : matrice de rotation seule (ciel) et matrice complète (monde)
+	Mtx_Identity(&camRot);
+	Mtx_RotateX(&camRot, CAM_PITCH, true);
+	Mtx_RotateY(&camRot, camYaw, true);
+
+	// Direction avant / droite du joueur dans le monde, d'après la caméra (transposée de la rotation)
+	float fx = -camRot.r[2].x, fz = -camRot.r[2].z;
+	float rx =  camRot.r[0].x, rz =  camRot.r[0].z;
+	float fl = sqrtf(fx * fx + fz * fz), rl = sqrtf(rx * rx + rz * rz);
+	if (fl > 1e-4f) { fx /= fl; fz /= fl; }
+	if (rl > 1e-4f) { rx /= rl; rz /= rl; }
+
+	float mx = rx * ix + fx * iy, mz = rz * ix + fz * iy;
+	float mag = sqrtf(mx * mx + mz * mz);
+	bool moving = mag > 0.05f;
+	if (moving)
+	{
+		if (mag > 1.0f) { mx /= mag; mz /= mag; mag = 1.0f; }
+		float spd = (run ? 0.9f : 0.45f) * dt;
+		float nx = px + mx * spd, nz = pz + mz * spd;
+		if (walkable(nx, pz)) px = nx;
+		if (walkable(px, nz)) pz = nz;
+
+		float target = atan2f(-mx, -mz), d = target - pyaw;
+		while (d >  M_PI) d -= 2.0f * M_PI;
+		while (d < -M_PI) d += 2.0f * M_PI;
+		pyaw += d * clamp01(dt * 12.0f);
+		walkT += dt * (run ? 14.0f : 9.0f);
+	}
+	py = ground(px, pz);
+
+	Mtx_Identity(&camView);
+	Mtx_Translate(&camView, 0.0f, 0.0f, -CAM_DIST, true);
+	Mtx_RotateX(&camView, CAM_PITCH, true);
+	Mtx_RotateY(&camView, camYaw, true);
+	Mtx_Translate(&camView, -px, -(py + 0.12f), -pz, true);
+
+	// Ombres : 8 arbres par frame (la lumière change lentement), joueur à chaque frame
+	static int sh_next = 0;
+	static bool first = true;
+	int count = first ? n_trees : 8;
+	first = false;
+	for (int k = 0; k < count && n_trees > 0; k++)
+	{
+		const TreeInst* T = &tinst[sh_next];
+		fill_shadow(sh_next, T->x, T->z, T->s, 0.45f * T->s, Lw);
+		sh_next = (sh_next + 1) % n_trees;
+	}
+	fill_shadow(NB_TREES, px, pz, 0.5f, 0.24f, Lw);
+	(void)moving;
+}
+
+// ======================= INIT / RENDU =======================
 static void sceneInit(void)
 {
-	// Load the vertex shader, create a shader program and bind it
 	vshader_dvlb = DVLB_ParseFile((u32*)vshader_shbin, vshader_shbin_size);
 	shaderProgramInit(&program);
 	shaderProgramSetVsh(&program, &vshader_dvlb->DVLE[0]);
 	C3D_BindProgram(&program);
 
-	// Get the location of the uniforms
 	uLoc_projection   = shaderInstanceGetUniformLocation(program.vertexShader, "projection");
 	uLoc_modelView    = shaderInstanceGetUniformLocation(program.vertexShader, "modelView");
 	uLoc_lightVec     = shaderInstanceGetUniformLocation(program.vertexShader, "lightVec");
@@ -494,277 +707,220 @@ static void sceneInit(void)
 	uLoc_lightClr     = shaderInstanceGetUniformLocation(program.vertexShader, "lightClr");
 	uLoc_ambClr       = shaderInstanceGetUniformLocation(program.vertexShader, "ambClr");
 	uLoc_material     = shaderInstanceGetUniformLocation(program.vertexShader, "material");
+	uLoc_swayU        = shaderInstanceGetUniformLocation(program.vertexShader, "swayU");
+	uLoc_swayAmp      = shaderInstanceGetUniformLocation(program.vertexShader, "swayAmp");
 
-	// Configure attributes for use with the vertex shader
 	C3D_AttrInfo* attrInfo = C3D_GetAttrInfo();
 	AttrInfo_Init(attrInfo);
 	AttrInfo_AddLoader(attrInfo, 0, GPU_FLOAT, 3); // v0=position
 	AttrInfo_AddLoader(attrInfo, 1, GPU_FLOAT, 2); // v1=texcoord
 	AttrInfo_AddLoader(attrInfo, 2, GPU_FLOAT, 3); // v2=normal
+	AttrInfo_AddLoader(attrInfo, 3, GPU_FLOAT, 2); // v3=sway
 
-	// Compute the projection matrix
 	Mtx_PerspTilt(&projection, C3D_AngleFromDegrees(80.0f), C3D_AspectRatioTop, 0.1f, 500.0f, false);
 
-	// Create the VBO : île | arbres | dôme | soleil/lune | étoiles
+	initMorton();
+	for (int i = 0; i < ILE_SEGMENTS; i++) rtab[i] = rayon_calc(i);
+	build_hmap();
 	build_island();
-	build_trees();
+	place_trees();
+	build_player();
 	build_sky();
-	size_t szTotal = sizeof(ile) + sizeof(tree) + sizeof(dome) + sizeof(sun) + sizeof(stars) + sizeof(shq);
-	vbo_data = linearAlloc(szTotal);
-	char* p = (char*)vbo_data;
-	memcpy(p, ile, sizeof(ile));     p += sizeof(ile);
-	memcpy(p, tree, sizeof(tree));   p += sizeof(tree);
-	memcpy(p, dome, sizeof(dome));   p += sizeof(dome);
-	memcpy(p, sun, sizeof(sun));     p += sizeof(sun);
-	memcpy(p, stars, sizeof(stars)); p += sizeof(stars);
-	memcpy(p, shq, sizeof(shq));
 
-	// Configure buffers
+	vbo = (vertex*)linearAlloc(VBO_VERTS * sizeof(vertex));
+	memset(vbo, 0, VBO_VERTS * sizeof(vertex));
+	memcpy(vbo + OFF_ILE,    ile,    sizeof(ile));
+	memcpy(vbo + OFF_TREES,  trees,  sizeof(trees));
+	memcpy(vbo + OFF_PLAYER, player, sizeof(player));
+	memcpy(vbo + OFF_DOME,   dome,   sizeof(dome));
+	memcpy(vbo + OFF_SUN,    sun,    sizeof(sun));
+	memcpy(vbo + OFF_STARS,  stars,  sizeof(stars));
+	GSPGPU_FlushDataCache(vbo, VBO_VERTS * sizeof(vertex));
+
 	C3D_BufInfo* bufInfo = C3D_GetBufInfo();
 	BufInfo_Init(bufInfo);
-	BufInfo_Add(bufInfo, vbo_data, sizeof(vertex), 3, 0x210);
+	BufInfo_Add(bufInfo, vbo, sizeof(vertex), 4, 0x3210);
 
-	initMorton();
-	if (!makeTexture(&kitten_tex))
-		svcBreak(USERBREAK_PANIC);
-	C3D_TexSetFilter(&kitten_tex, GPU_NEAREST, GPU_NEAREST);
-	C3D_TexBind(0, &kitten_tex);
+	if (!makeTexture(&pal_tex)) svcBreak(USERBREAK_PANIC);
+	C3D_TexSetFilter(&pal_tex, GPU_NEAREST, GPU_NEAREST);
+	C3D_TexBind(0, &pal_tex);
 
 	sample_sky(tod);
-	if (!makeSkyTexture(&sky_tex))
-		svcBreak(USERBREAK_PANIC);
+	if (!makeSkyTexture(&sky_tex)) svcBreak(USERBREAK_PANIC);
 	C3D_TexSetFilter(&sky_tex, GPU_LINEAR, GPU_LINEAR);
 	C3D_TexSetWrap(&sky_tex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
 
-	if (!makeSunTexture(&sun_tex))
-		svcBreak(USERBREAK_PANIC);
+	if (!makeSunTexture(&sun_tex)) svcBreak(USERBREAK_PANIC);
 	C3D_TexSetFilter(&sun_tex, GPU_LINEAR, GPU_LINEAR);
 	C3D_TexSetWrap(&sun_tex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
 
-	// First fragment shading substage: texture color * vertex color (lighting)
+	// Un seul réglage de TexEnv pour toute la scène : texture * couleur du vertex
 	C3D_TexEnv* env = C3D_GetTexEnv(0);
 	C3D_TexEnvInit(env);
 	C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, GPU_PRIMARY_COLOR, 0);
 	C3D_TexEnvFunc(env, C3D_Both, GPU_MODULATE);
+
+	// Position de départ
+	px = 0.0f; pz = 0.0f; py = ground(px, pz);
 }
 
-// Dessine un disque (soleil / lune) à la position pos. La couleur/alpha passent par ambClr
-// (le shader sort ambClr * texture) : aucun état GPU à modifier.
-static void drawGlow(const float* pos, float scale, float r, float g, float b, float a, int firstVert, int count)
+// Dessine un disque (soleil / lune) dans la direction dir (monde) : billboard en repère vue
+static void drawGlow(const float* dir, float scale, float r, float g, float b, float a)
 {
+	const float R = 90.0f;
+	float p[3];
+	for (int i = 0; i < 3; i++)
+		p[i] = R * (camRot.r[i].x * dir[0] + camRot.r[i].y * dir[1] + camRot.r[i].z * dir[2]);
 	C3D_Mtx m;
 	Mtx_Identity(&m);
-	Mtx_Translate(&m, pos[0], pos[1], pos[2], true);
+	Mtx_Translate(&m, p[0], p[1], p[2], true);
 	Mtx_Scale(&m, scale, scale, 1.0f);
 	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &m);
 	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, r, g, b, a);
-	C3D_DrawArrays(GPU_TRIANGLES, firstVert, count);
+	C3D_DrawArrays(GPU_TRIANGLES, OFF_SUN, SUN_VERTS);
 }
 
 static void sceneRender(void)
 {
-	const int FIRST_DOME = ILE_VERTS + TREE_VERTS;
-	const int FIRST_SUN  = FIRST_DOME + DOME_VERTS;
-	const int FIRST_STAR = FIRST_SUN + SUN_VERTS;
-	const int FIRST_SHADOW = FIRST_STAR + STAR_VERTS;
-
-	// Le TexEnv ne change jamais : couleur finale = texture * couleur du vertex.
-	// Le ciel, les astres et les ombres passent par les uniformes (ambClr = teinte + alpha, lightClr = 0).
+	// Uniformes communs
 	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_projection, &projection);
 	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_material,   &material);
+	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_swayU,   sinf(swayT), cosf(swayT), 0.0f, 0.0f);
+	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_swayAmp, 0.03f, 0.0f, 0.02f, 0.0f);
 	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_lightClr, 0.0f, 0.0f, 0.0f, 0.0f);
 
-	// --- Ciel : dôme, puis étoiles / soleil / lune sans test de profondeur ---
-	{
-		C3D_Mtx skyMv;
-		Mtx_Identity(&skyMv);
-		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &skyMv);
-		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, 1.0f, 1.0f, 1.0f, 1.0f);
-		C3D_TexBind(0, &sky_tex);
-		C3D_DrawArrays(GPU_TRIANGLES, FIRST_DOME, DOME_VERTS);
+	// --- Ciel : dôme (rotation de la caméra seule), puis étoiles / soleil / lune ---
+	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &camRot);
+	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, 1.0f, 1.0f, 1.0f, 1.0f);
+	C3D_TexBind(0, &sky_tex);
+	C3D_DrawArrays(GPU_TRIANGLES, OFF_DOME, DOME_VERTS);
 
-		C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
-		C3D_TexBind(0, &sun_tex);
-
-		float night = clamp01(-sunElev * 4.0f);
-		if (night > 0.0f)
-		{
-			C3D_Mtx st;
-			Mtx_Identity(&st);
-			Mtx_RotateY(&st, starYaw, true);
-			C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &st);
-			C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, 0.9f, 0.95f, 1.0f, night);
-			C3D_DrawArrays(GPU_TRIANGLES, FIRST_STAR, STAR_VERTS);
-		}
-
-		float sunFade = clamp01((sunElev + 0.15f) * 8.0f);
-		if (sunFade > 0.0f)
-		{
-			float e = clamp01(sunElev * 3.0f);   // 0 = horizon (orange, gros), 1 = haut (jaune)
-			drawGlow(sunPos, 1.0f + 0.5f * (1.0f - e), 1.0f, 0.45f + 0.5f * e, 0.2f + 0.65f * e, sunFade, FIRST_SUN, SUN_VERTS);
-		}
-
-		float moonFade = clamp01((-sunElev + 0.15f) * 8.0f);
-		if (moonFade > 0.0f)
-			drawGlow(moonPos, 0.7f, 0.75f, 0.82f, 1.0f, moonFade, FIRST_SUN, SUN_VERTS);
-
-		C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
-		C3D_TexBind(0, &kitten_tex);
-	}
-
-	// Calculate the modelView matrix
-	C3D_Mtx modelView;
-	Mtx_Identity(&modelView);
-	Mtx_Translate(&modelView, 0.0, -0.3, -4.0, true);
-	Mtx_RotateX(&modelView, 0.5f, true);
-	Mtx_RotateY(&modelView, angleY, true);
-
-	angleX += dt * 1.047f;
-	angleY += dt * 0.5236f;
-
-	// Lumière : mélange soleil / lune, direction VERS la source (repère vue).
-	// On la ramène un peu vers la caméra (z > 0) pour que la face visible de l'île soit éclairée.
-	float phi = 2.0f * M_PI * (tod - 0.25f);
-	float ws = clamp01((sunElev + 0.12f) / 0.24f);
-	ws = ws * ws * (3.0f - 2.0f * ws);      // bascule rapide soleil -> lune autour de l'horizon
-	float wm = 1.0f - ws;
-	float L[3] = {
-		ws * 0.8f * cosf(phi) + wm * -0.8f * cosf(phi),
-		ws * sunElev          + wm * -sunElev,
-		0.45f
-	};
-	if (L[1] < 0.30f) L[1] = 0.30f;   // la lumière vient toujours un peu d'en haut (jamais de face pile)
-	normalize3(L);
-	float H[3] = { L[0], L[1], L[2] + 1.0f };   // vecteur "half" = L + V (V = vers la caméra)
-	normalize3(H);
-
-	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView,  &modelView);
-	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_lightVec,     -L[0], -L[1], -L[2], 0.0f);
-	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_lightHalfVec, -H[0], -H[1], -H[2], 0.0f);
-	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_lightClr,     cur[12], cur[13], cur[14], 1.0f);
-	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr,       fmaxf(cur[9], 0.14f), fmaxf(cur[10], 0.14f), fmaxf(cur[11], 0.18f), 1.0f);
-
-	// Draw the island
-	C3D_DrawArrays(GPU_TRIANGLES, 0, ILE_VERTS);
-
-	// Direction de la lumière dans le repère de l'île (inverse de la rotation = transposée)
-	C3D_Mtx rot;
-	Mtx_Identity(&rot);
-	Mtx_RotateX(&rot, 0.5f, true);
-	Mtx_RotateY(&rot, angleY, true);
-	float Lm[3] = {
-		rot.r[0].x * L[0] + rot.r[1].x * L[1] + rot.r[2].x * L[2],
-		rot.r[0].y * L[0] + rot.r[1].y * L[1] + rot.r[2].y * L[2],
-		rot.r[0].z * L[0] + rot.r[1].z * L[1] + rot.r[2].z * L[2],
-	};
-	// Ombre portée au sol : opposée à la lumière, longueur = hauteur d'arbre * tan(angle)
-	float sdx = -Lm[0], sdz = -Lm[2];
-	float sl = sqrtf(sdx * sdx + sdz * sdz);
-	float shLen = 0.38f * sl / (Lm[1] > 0.15f ? Lm[1] : 0.15f);
-	if (shLen > 0.5f) shLen = 0.5f;
-	if (sl > 0.0001f) { sdx /= sl; sdz /= sl; }
-	float bright = fmaxf(cur[12], fmaxf(cur[13], cur[14]));
-
-	// Ombres des arbres : disques flous noirs étirés (alpha dans ambClr), sans écriture de profondeur
+	C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
 	C3D_TexBind(0, &sun_tex);
-	C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_COLOR);
-	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_lightClr, 0.0f, 0.0f, 0.0f, 0.0f);
-	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr,   0.0f, 0.0f, 0.0f, 0.55f * clamp01(bright * 1.2f));
-	for (int t = 0; t < NB_TREES; t++)
-	{
-		float x = tree_pos[t][0], z = tree_pos[t][1];
-		// L'ombre ne doit pas dépasser du bord de l'île
-		float len = shLen;
-		while (len > 0.05f)
-		{
-			float ex = x + sdx * len, ez = z + sdz * len;
-			if (ex * ex + ez * ez < 0.55f * 0.55f) break;
-			len -= 0.04f;
-		}
-		float cx = x + sdx * len * 0.5f, cz = z + sdz * len * 0.5f;
-		C3D_Mtx sm;
-		Mtx_Copy(&sm, &modelView);
-		Mtx_Translate(&sm, cx, ground(cx, cz) + 0.03f, cz, true);
-		Mtx_RotateY(&sm, atan2f(-sdz, sdx), true);
-		Mtx_Scale(&sm, (len * 0.5f + 0.10f) * 1.7f, 1.0f, 0.20f);
-		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &sm);
-		C3D_DrawArrays(GPU_TRIANGLES, FIRST_SHADOW, 6);
-	}
-	C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
-	C3D_TexBind(0, &kitten_tex);
 
-	// Arbres : un dessin par arbre, avec un léger balancement
-	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_lightClr, cur[12], cur[13], cur[14], 1.0f);
-	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr,   fmaxf(cur[9], 0.14f), fmaxf(cur[10], 0.14f), fmaxf(cur[11], 0.18f), 1.0f);
-	for (int t = 0; t < NB_TREES; t++)
+	float night = clamp01(-sunElev * 4.0f);
+	if (night > 0.0f)
 	{
-		float x = tree_pos[t][0], z = tree_pos[t][1];
-		C3D_Mtx tm;
-		Mtx_Copy(&tm, &modelView);
-		Mtx_Translate(&tm, x, ground(x, z) - 0.02f, z, true);
-		Mtx_RotateZ(&tm, 0.06f * sinf(angleX * 4.0f + x * 5.0f), true);
-		Mtx_RotateX(&tm, 0.04f * sinf(angleX * 3.0f + z * 5.0f), true);
-		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &tm);
-		C3D_DrawArrays(GPU_TRIANGLES, ILE_VERTS, TREE_VERTS);
+		C3D_Mtx st;
+		Mtx_Copy(&st, &camRot);
+		Mtx_RotateY(&st, starYaw, true);
+		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &st);
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, 0.9f, 0.95f, 1.0f, night);
+		C3D_DrawArrays(GPU_TRIANGLES, OFF_STARS, STAR_VERTS);
+	}
+	float sunFade = clamp01((sunElev + 0.15f) * 8.0f);
+	if (sunFade > 0.0f)
+	{
+		float e = clamp01(sunElev * 3.0f);
+		drawGlow(sunDir, 1.0f + 0.5f * (1.0f - e), 1.0f, 0.45f + 0.5f * e, 0.2f + 0.65f * e, sunFade);
+	}
+	float moonFade = clamp01((-sunElev + 0.15f) * 8.0f);
+	if (moonFade > 0.0f)
+		drawGlow(moonDir, 0.7f, 0.75f, 0.82f, 1.0f, moonFade);
+
+	C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
+	C3D_TexBind(0, &pal_tex);
+
+	// --- Lumière en repère vue ---
+	float lv[3];
+	for (int i = 0; i < 3; i++)
+		lv[i] = camRot.r[i].x * Lw[0] + camRot.r[i].y * Lw[1] + camRot.r[i].z * Lw[2];
+	float H[3] = { lv[0], lv[1], lv[2] + 1.0f };   // half-vector = L + V
+	normalize3(H);
+	float amb[3] = { fmaxf(cur[9], 0.14f), fmaxf(cur[10], 0.14f), fmaxf(cur[11], 0.18f) };
+
+	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &camView);
+	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_lightVec,     -lv[0], -lv[1], -lv[2], 0.0f);
+	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_lightHalfVec, -H[0],  -H[1],  -H[2],  0.0f);
+	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_lightClr,     cur[12], cur[13], cur[14], 1.0f);
+	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr,       amb[0], amb[1], amb[2], 1.0f);
+
+	// Terrain
+	C3D_DrawArrays(GPU_TRIANGLES, OFF_ILE, ILE_VERTS);
+
+	// Ombres : mélangées, sans écriture de profondeur, noires (alpha dans ambClr)
+	{
+		float bright = fmaxf(cur[12], fmaxf(cur[13], cur[14]));
+		C3D_TexBind(0, &sun_tex);
+		C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_COLOR);
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_lightClr, 0.0f, 0.0f, 0.0f, 0.0f);
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr,   0.0f, 0.0f, 0.0f, 0.55f * clamp01(bright * 1.2f));
+		C3D_DrawArrays(GPU_TRIANGLES, OFF_SHADOW, NB_SHADOWS * SH_VERTS);
+		C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
+		C3D_TexBind(0, &pal_tex);
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_lightClr, cur[12], cur[13], cur[14], 1.0f);
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr,   amb[0], amb[1], amb[2], 1.0f);
+	}
+
+	// Arbres (une seule draw call, le balancement est fait dans le shader)
+	C3D_DrawArrays(GPU_TRIANGLES, OFF_TREES, n_trees * TREE_VERTS);
+
+	// Joueur
+	{
+		C3D_Mtx m;
+		Mtx_Copy(&m, &camView);
+		float bob = 0.012f * fabsf(sinf(walkT));
+		Mtx_Translate(&m, px, py + bob, pz, true);
+		Mtx_RotateY(&m, pyaw, true);
+		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &m);
+		C3D_DrawArrays(GPU_TRIANGLES, OFF_PLAYER, n_player);
 	}
 }
 
-
 static void sceneExit(void)
 {
-	// Free the texture
-	C3D_TexDelete(&kitten_tex);
-	C3D_TexDelete(&sky_tex);C3D_TexDelete(&sun_tex);
-
-	// Free the VBO
-	linearFree(vbo_data);
-
-	// Free the shader program
+	C3D_TexDelete(&pal_tex);
+	C3D_TexDelete(&sky_tex);
+	C3D_TexDelete(&sun_tex);
+	linearFree(vbo);
 	shaderProgramFree(&program);
 	DVLB_Free(vshader_dvlb);
 }
 
 int main()
 {
-	// Initialize graphics
 	osSetSpeedupEnable(true);   // New 3DS : CPU 804 MHz + cache L2 (sans effet sur Old 3DS)
 	gfxInitDefault();
 	C3D_Init(C3D_DEFAULT_CMDBUF_SIZE);
 
-	// Initialize the render target
 	C3D_RenderTarget* target = C3D_RenderTargetCreate(240, 400, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
 	C3D_RenderTargetSetOutput(target, GFX_TOP, GFX_LEFT, DISPLAY_TRANSFER_FLAGS);
 
-	// Initialize the scene
 	sceneInit();
-C3D_CullFace(GPU_CULL_NONE);
-PrintConsole bottomScreen;
-consoleInit(GFX_BOTTOM, &bottomScreen);
+	C3D_CullFace(GPU_CULL_NONE);
+	PrintConsole bottomScreen;
+	consoleInit(GFX_BOTTOM, &bottomScreen);
 
-	// Main loop
+	u64 last = 0, lastPrint = 0;
+	int frames = 0;
 	while (aptMainLoop())
 	{
 		u64 now = osGetTime();
-		static u64 last = 0, lastPrint = 0; static int frames = 0;
 		if (last) { dt = (now - last) / 1000.0f; if (dt > 0.1f) dt = 0.1f; }
 		last = now; frames++;
+
 		hidScanInput();
+		u32 kDown = hidKeysDown(), kHeld = hidKeysHeld();
+		if (kDown & KEY_START) break;
+		if (kDown & KEY_A) paused = !paused;
+		float speed = (kHeld & KEY_DRIGHT) ? 10.0f : ((kHeld & KEY_DLEFT) ? -10.0f : 1.0f);
 
-		// Respond to user input
-		u32 kDown = hidKeysDown();
-		if (kDown & KEY_START)
-			break; // break in order to return to hbmenu
-		if (kDown & KEY_A)
-			paused = !paused;
-		float speed = (hidKeysHeld() & KEY_R) ? 10.0f : ((hidKeysHeld() & KEY_L) ? -10.0f : 1.0f);
+		circlePosition cp;
+		hidCircleRead(&cp);
+		float ix = cp.dx / 156.0f, iy = cp.dy / 156.0f;
+		if (fabsf(ix) < 0.12f) ix = 0;
+		if (fabsf(iy) < 0.12f) iy = 0;
+		float camTurn = ((kHeld & KEY_R) ? 1.6f : 0.0f) - ((kHeld & KEY_L) ? 1.6f : 0.0f);
 
-		// Render the scene
 		C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
-			sceneUpdate(speed);   // après FrameBegin : le GPU a fini la frame précédente, on peut réécrire la texture du ciel
+			// Après FrameBegin : le GPU a fini la frame précédente, on peut réécrire textures et vertices dynamiques
+			sceneUpdate(speed);
+			gameUpdate(ix, iy, camTurn, (kHeld & KEY_B) != 0);
 			C3D_RenderTargetClear(target, C3D_CLEAR_ALL, clearColor, 0);
 			C3D_FrameDrawOn(target);
 			sceneRender();
 		C3D_FrameEnd(0);
+
 		if (now - lastPrint >= 1000)
 		{
 			consoleSelect(&bottomScreen);
@@ -773,21 +929,15 @@ consoleInit(GFX_BOTTOM, &bottomScreen);
 			printf("\x1b[3;1HGPU:    %6.2f%%\x1b[K", C3D_GetDrawingTime() * 6.0f);
 			printf("\x1b[4;1HCmdBuf: %6.2f%%\x1b[K", C3D_GetCmdBufUsage() * 100.0f);
 			printf("\x1b[6;1HHeure:  %02d:%02d%s\x1b[K", (int)(tod * 24.0f), (int)(tod * 1440.0f) % 60, paused ? " (pause)" : "");
-			printf("\x1b[8;1HA: pause   R: x10   L: retour   START: quitter");
+			printf("\x1b[8;1HPad: marcher   B: courir   L/R: camera");
+			printf("\x1b[9;1HA: pause heure   Gauche/Droite: x10");
+			printf("\x1b[10;1HSTART: quitter");
 			frames = 0; lastPrint = now;
 		}
 	}
 
-	// Deinitialize the scene
 	sceneExit();
-
-	// Deinitialize graphics
 	C3D_Fini();
 	gfxExit();
 	return 0;
 }
-
-
-
-
-
