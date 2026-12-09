@@ -193,10 +193,10 @@ static C3D_Mtx projection;
 static C3D_Mtx material =
 {
 	{
-	{ { 0.0f, 1.0f, 1.0f, 1.0f } },    // Ambient (la couleur vient de ambClr)
-	{ { 0.0f, 0.90f, 0.90f, 0.90f } }, // Diffuse
+	{ { 1.0f, 1.0f, 1.0f, 1.0f } },    // Ambient (couleur et alpha viennent de ambClr)
+	{ { 0.0f, 0.60f, 0.60f, 0.60f } }, // Diffuse
 	{ { 0.0f, 0.05f, 0.05f, 0.05f } }, // Specular (quasi nul : herbe et roche ne brillent pas)
-	{ { 1.0f, 0.0f, 0.0f, 0.0f } },   // Emission
+	{ { 0.0f, 0.0f, 0.0f, 0.0f } },   // Emission
 	}
 };
 
@@ -450,11 +450,6 @@ static float sunPos[3], moonPos[3];   // positions (vue) du soleil et de la lune
 static float starYaw = 0.0f;
 
 
-static u32 abgr(float r, float g, float b, float a)
-{
-	return ((u32)(clamp01(a) * 255) << 24) | ((u32)(clamp01(b) * 255) << 16) |
-	       ((u32)(clamp01(g) * 255) << 8)  |  (u32)(clamp01(r) * 255);
-}
 
 static void normalize3(float* v)
 {
@@ -553,15 +548,16 @@ static void sceneInit(void)
 	C3D_TexEnvFunc(env, C3D_Both, GPU_MODULATE);
 }
 
-// Dessine un disque (soleil / lune) à la position pos, avec une teinte et une échelle
-static void drawGlow(const float* pos, float scale, u32 tint, int firstVert, int count)
+// Dessine un disque (soleil / lune) à la position pos. La couleur/alpha passent par ambClr
+// (le shader sort ambClr * texture) : aucun état GPU à modifier.
+static void drawGlow(const float* pos, float scale, float r, float g, float b, float a, int firstVert, int count)
 {
 	C3D_Mtx m;
 	Mtx_Identity(&m);
 	Mtx_Translate(&m, pos[0], pos[1], pos[2], true);
 	Mtx_Scale(&m, scale, scale, 1.0f);
 	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &m);
-	C3D_TexEnvColor(C3D_GetTexEnv(0), tint);
+	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, r, g, b, a);
 	C3D_DrawArrays(GPU_TRIANGLES, firstVert, count);
 }
 
@@ -572,25 +568,22 @@ static void sceneRender(void)
 	const int FIRST_STAR = FIRST_SUN + SUN_VERTS;
 	const int FIRST_SHADOW = FIRST_STAR + STAR_VERTS;
 
-	// --- Ciel : dessiné en premier, sans éclairage ---
+	// Le TexEnv ne change jamais : couleur finale = texture * couleur du vertex.
+	// Le ciel, les astres et les ombres passent par les uniformes (ambClr = teinte + alpha, lightClr = 0).
+	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_projection, &projection);
+	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_material,   &material);
+	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_lightClr, 0.0f, 0.0f, 0.0f, 0.0f);
+
+	// --- Ciel : dôme, puis étoiles / soleil / lune sans test de profondeur ---
 	{
 		C3D_Mtx skyMv;
 		Mtx_Identity(&skyMv);
-		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_projection, &projection);
-		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView,  &skyMv);
-
-		C3D_TexEnv* senv = C3D_GetTexEnv(0);
-		C3D_TexEnvSrc(senv, C3D_Both, GPU_TEXTURE0, 0, 0);
-		C3D_TexEnvFunc(senv, C3D_Both, GPU_REPLACE);
+		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &skyMv);
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, 1.0f, 1.0f, 1.0f, 1.0f);
 		C3D_TexBind(0, &sky_tex);
 		C3D_DrawArrays(GPU_TRIANGLES, FIRST_DOME, DOME_VERTS);
 
-		// Étoiles, soleil, lune : mélange additif, sans test de profondeur,
-		// couleur = texture blanche * constante du TexEnv
 		C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
-		C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE, GPU_SRC_ALPHA, GPU_ONE);
-		C3D_TexEnvSrc(senv, C3D_Both, GPU_TEXTURE0, GPU_CONSTANT, 0);
-		C3D_TexEnvFunc(senv, C3D_Both, GPU_MODULATE);
 		C3D_TexBind(0, &sun_tex);
 
 		float night = clamp01(-sunElev * 4.0f);
@@ -600,7 +593,7 @@ static void sceneRender(void)
 			Mtx_Identity(&st);
 			Mtx_RotateY(&st, starYaw, true);
 			C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &st);
-			C3D_TexEnvColor(senv, abgr(0.9f, 0.95f, 1.0f, night));
+			C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, 0.9f, 0.95f, 1.0f, night);
 			C3D_DrawArrays(GPU_TRIANGLES, FIRST_STAR, STAR_VERTS);
 		}
 
@@ -608,21 +601,15 @@ static void sceneRender(void)
 		if (sunFade > 0.0f)
 		{
 			float e = clamp01(sunElev * 3.0f);   // 0 = horizon (orange, gros), 1 = haut (jaune)
-			drawGlow(sunPos, 1.0f + 0.5f * (1.0f - e),
-			         abgr(1.0f, 0.45f + 0.5f * e, 0.2f + 0.65f * e, sunFade), FIRST_SUN, SUN_VERTS);
+			drawGlow(sunPos, 1.0f + 0.5f * (1.0f - e), 1.0f, 0.45f + 0.5f * e, 0.2f + 0.65f * e, sunFade, FIRST_SUN, SUN_VERTS);
 		}
 
-		float moonElev = -sunElev;
-		float moonFade = clamp01((moonElev + 0.15f) * 8.0f);
+		float moonFade = clamp01((-sunElev + 0.15f) * 8.0f);
 		if (moonFade > 0.0f)
-			drawGlow(moonPos, 0.7f, abgr(0.75f, 0.82f, 1.0f, moonFade), FIRST_SUN, SUN_VERTS);
+			drawGlow(moonPos, 0.7f, 0.75f, 0.82f, 1.0f, moonFade, FIRST_SUN, SUN_VERTS);
 
-		// Réglages normaux pour l'île et les arbres
-		C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
 		C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
 		C3D_TexBind(0, &kitten_tex);
-		C3D_TexEnvSrc(senv, C3D_Both, GPU_TEXTURE0, GPU_PRIMARY_COLOR, 0);
-		C3D_TexEnvFunc(senv, C3D_Both, GPU_MODULATE);
 	}
 
 	// Calculate the modelView matrix
@@ -651,9 +638,7 @@ static void sceneRender(void)
 	float H[3] = { L[0], L[1], L[2] + 1.0f };   // vecteur "half" = L + V (V = vers la caméra)
 	normalize3(H);
 
-	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_projection, &projection);
 	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView,  &modelView);
-	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_material,   &material);
 	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_lightVec,     -L[0], -L[1], -L[2], 0.0f);
 	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_lightHalfVec, -H[0], -H[1], -H[2], 0.0f);
 	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_lightClr,     cur[12], cur[13], cur[14], 1.0f);
@@ -676,35 +661,41 @@ static void sceneRender(void)
 	float sdx = -Lm[0], sdz = -Lm[2];
 	float sl = sqrtf(sdx * sdx + sdz * sdz);
 	float shLen = 0.38f * sl / (Lm[1] > 0.15f ? Lm[1] : 0.15f);
-	if (shLen > 0.7f) shLen = 0.7f;
+	if (shLen > 0.5f) shLen = 0.5f;
 	if (sl > 0.0001f) { sdx /= sl; sdz /= sl; }
 	float bright = fmaxf(cur[12], fmaxf(cur[13], cur[14]));
 
-	// Ombres des arbres : disques flous noirs étirés, mélangés, sans écriture de profondeur
+	// Ombres des arbres : disques flous noirs étirés (alpha dans ambClr), sans écriture de profondeur
+	C3D_TexBind(0, &sun_tex);
+	C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_COLOR);
+	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_lightClr, 0.0f, 0.0f, 0.0f, 0.0f);
+	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr,   0.0f, 0.0f, 0.0f, 0.55f * clamp01(bright * 1.2f));
+	for (int t = 0; t < NB_TREES; t++)
 	{
-		C3D_TexEnv* henv = C3D_GetTexEnv(0);
-		C3D_TexEnvSrc(henv, C3D_Both, GPU_TEXTURE0, GPU_CONSTANT, 0);
-		C3D_TexEnvColor(henv, abgr(0.0f, 0.0f, 0.0f, 0.55f * clamp01(bright * 1.2f)));
-		C3D_TexBind(0, &sun_tex);
-		C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_COLOR);
-		for (int t = 0; t < NB_TREES; t++)
+		float x = tree_pos[t][0], z = tree_pos[t][1];
+		// L'ombre ne doit pas dépasser du bord de l'île
+		float len = shLen;
+		while (len > 0.05f)
 		{
-			float x = tree_pos[t][0], z = tree_pos[t][1];
-			float cx = x + sdx * shLen * 0.5f, cz = z + sdz * shLen * 0.5f;
-			C3D_Mtx sm;
-			Mtx_Copy(&sm, &modelView);
-			Mtx_Translate(&sm, cx, ground(cx, cz) + 0.03f, cz, true);
-			Mtx_RotateY(&sm, atan2f(-sdz, sdx), true);
-			Mtx_Scale(&sm, (shLen * 0.5f + 0.10f) * 1.7f, 1.0f, 0.20f);
-			C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &sm);
-			C3D_DrawArrays(GPU_TRIANGLES, FIRST_SHADOW, 6);
+			float ex = x + sdx * len, ez = z + sdz * len;
+			if (ex * ex + ez * ez < 0.55f * 0.55f) break;
+			len -= 0.04f;
 		}
-		C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
-		C3D_TexBind(0, &kitten_tex);
-		C3D_TexEnvSrc(henv, C3D_Both, GPU_TEXTURE0, GPU_PRIMARY_COLOR, 0);
+		float cx = x + sdx * len * 0.5f, cz = z + sdz * len * 0.5f;
+		C3D_Mtx sm;
+		Mtx_Copy(&sm, &modelView);
+		Mtx_Translate(&sm, cx, ground(cx, cz) + 0.03f, cz, true);
+		Mtx_RotateY(&sm, atan2f(-sdz, sdx), true);
+		Mtx_Scale(&sm, (len * 0.5f + 0.10f) * 1.7f, 1.0f, 0.20f);
+		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &sm);
+		C3D_DrawArrays(GPU_TRIANGLES, FIRST_SHADOW, 6);
 	}
+	C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
+	C3D_TexBind(0, &kitten_tex);
 
 	// Arbres : un dessin par arbre, avec un léger balancement
+	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_lightClr, cur[12], cur[13], cur[14], 1.0f);
+	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr,   fmaxf(cur[9], 0.14f), fmaxf(cur[10], 0.14f), fmaxf(cur[11], 0.18f), 1.0f);
 	for (int t = 0; t < NB_TREES; t++)
 	{
 		float x = tree_pos[t][0], z = tree_pos[t][1];
