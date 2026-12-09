@@ -2,7 +2,7 @@
 
 ; Uniforms
 .fvec projection[4], modelView[4]
-.fvec lightVec, lightHalfVec, lightClr, material[4]
+.fvec lightVec, lightHalfVec, lightClr, ambClr, material[4]
 .alias mat_amb material[0]
 .alias mat_dif material[1]
 .alias mat_spe material[2]
@@ -76,7 +76,7 @@
 	mad r1, r2, mat_dif, r1
 
 	; r1 += ambientColor * lightClr
-	mov r2, lightClr
+	mov r2, ambClr
 	mad r1, r2, mat_amb, r1
 
 	; outclr = clamp r1 to [0,1]
@@ -85,3 +85,5 @@
 	; We're finished
 	end
 .end
+
+
