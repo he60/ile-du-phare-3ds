@@ -492,7 +492,7 @@ static bool makeSkyTexture(C3D_Tex* tex)
 static vertex dome[DOME_VERTS];
 static vertex sun[SUN_VERTS];      // carré centré sur l'origine
 static vertex stars[STAR_VERTS];
-static C3D_Tex sun_tex, glow_tex;
+static C3D_Tex sun_tex, glow_tex, ray_tex;
 
 static void dome_vertex(vertex* v, int i, int k)
 {
@@ -621,6 +621,34 @@ static bool makeGlowTexture(C3D_Tex* tex)
 			float a = clamp01(expf(-d * d * 5.2f) * edge);
 			buf[y * 64 + x] = (255u << 24) | (255u << 16) | (255u << 8) | (u32)(a * 255);
 		}
+	uploadLinearTex(tex, buf, 64, 64);
+	return true;
+}
+
+// Texture 64x64 en VRAM : faisceau volumétrique de lumière avec stries fines (god rays)
+static bool makeRayTexture(C3D_Tex* tex)
+{
+	if (!C3D_TexInitVRAM(tex, 64, 64, GPU_RGBA8))
+		return false;
+	static u32 buf[64 * 64];
+	for (int y = 0; y < 64; y++)
+	{
+		float v = y / 63.0f; // 0 = haut du rayon, 1 = sol
+		// Fondu doux en haut et en bas pour ne jamais voir le bord du quad
+		float fv = smooth01(v / 0.25f) * smooth01((1.0f - v) / 0.38f);
+		for (int x = 0; x < 64; x++)
+		{
+			float u = x / 63.0f;
+			float fu = sinf(u * M_PI);
+			fu = fu * fu;
+			// 3 fines stries lumineuses dans le faisceau (comme à travers le feuillage)
+			float streak = 0.55f
+				+ 0.25f * powf(0.5f + 0.5f * sinf(u * M_PI * 5.0f + 0.4f), 2.0f)
+				+ 0.20f * powf(0.5f + 0.5f * sinf(u * M_PI * 9.0f - 0.8f), 2.0f);
+			float a = clamp01(fu * fv * streak);
+			buf[y * 64 + x] = (255u << 24) | (255u << 16) | (255u << 8) | (u32)(a * 255);
+		}
+	}
 	uploadLinearTex(tex, buf, 64, 64);
 	return true;
 }
@@ -816,6 +844,11 @@ static void build_sea(void)
 #define NB_CRYSTALS 15
 #define CRYS_VERTS  24
 #define BOAT_MAX    180
+#define NB_RAYS     14
+#define RAY_VERTS   (NB_RAYS * 6)
+
+typedef struct { float x, z, w, h, ph; } LightRay;
+static LightRay lightRays[NB_RAYS];
 
 static const float islet_pos[NB_ISLETS][4] = {
 	{  15.5f, -11.0f, 2.4f, 0.95f },
@@ -1068,6 +1101,22 @@ static void build_boat(void)
 	add_octa(boat_mesh, &n_boat, BOAT_MAX, 0.0f, 0.58f, 0.04f, 0.015f, 0.025f, 0.06f, 0.0f, C_RED);
 }
 
+static void init_rays(void)
+{
+	// 14 faisceaux de lumière placés dans les clairières et entre les arbres de l'île
+	for (int i = 0; i < NB_RAYS; i++)
+	{
+		float a = (i + 0.35f * frand()) * (2.0f * M_PI / NB_RAYS);
+		float r = 0.45f + (i % 3) * 0.65f + 0.35f * frand();
+		if (r > ISLE_R * 0.78f) r = ISLE_R * 0.78f;
+		lightRays[i].x  = cosf(a) * r;
+		lightRays[i].z  = sinf(a) * r;
+		lightRays[i].w  = 0.26f + 0.20f * frand();
+		lightRays[i].h  = 1.65f + 0.75f * frand();
+		lightRays[i].ph = frand() * 6.28f;
+	}
+}
+
 static void init_crystals(void)
 {
 	int n = 0;
@@ -1132,7 +1181,8 @@ static void init_crystals(void)
 #define OFF_FF      (OFF_PROPS + PROP_MAX)
 #define OFF_CRYSTAL (OFF_FF + FF_VERTS)
 #define OFF_BOAT    (OFF_CRYSTAL + CRYS_VERTS)
-#define VBO_VERTS   (OFF_BOAT + BOAT_MAX)
+#define OFF_RAYS    (OFF_BOAT + BOAT_MAX)
+#define VBO_VERTS   (OFF_RAYS + RAY_VERTS)
 
 static vertex* vbo;
 
@@ -1453,6 +1503,58 @@ static void gameUpdate(float ix, float iy, float camTurnX, float camTurnY, bool 
 		}
 		GSPGPU_FlushDataCache(o, FF_VERTS * sizeof(vertex));
 	}
+
+	// Faisceaux volumétriques de lumière (God Rays orientés selon Lw et face à la caméra)
+	{
+		// Position caméra dans le monde (pour le billboard cylindrique autour de Lw)
+		float cdist = inBoat ? 2.35f : CAM_DIST;
+		float camWx = firstPerson ? px : (px - sinf(camYaw) * cosf(camPitch) * cdist);
+		float camWy = firstPerson ? (py + 0.21f) : (py + 0.14f + sinf(camPitch) * cdist);
+		float camWz = firstPerson ? pz : (pz + cosf(camYaw) * cosf(camPitch) * cdist);
+
+		vertex* o = vbo + OFF_RAYS;
+		int n = 0;
+		for (int i = 0; i < NB_RAYS; i++)
+		{
+			const LightRay* R = &lightRays[i];
+			float bx = R->x, bz = R->z, by = ground(bx, bz) - 0.05f;
+			// Sommet du faisceau : suit exactement la direction du soleil/lune Lw
+			float tx = bx + Lw[0] * R->h;
+			float ty = by + Lw[1] * R->h;
+			float tz = bz + Lw[2] * R->h;
+			// Vecteur de largeur = normalize(cross(Lw, dir_vers_cam))
+			float mx = (bx + tx) * 0.5f, my = (by + ty) * 0.5f, mz = (bz + tz) * 0.5f;
+			float vx = camWx - mx, vy2 = camWy - my, vz = camWz - mz;
+			float sx = Lw[1] * vz - Lw[2] * vy2;
+			float sy = Lw[2] * vx - Lw[0] * vz;
+			float sz = Lw[0] * vy2 - Lw[1] * vx;
+			float sl = sqrtf(sx * sx + sy * sy + sz * sz);
+			if (sl > 1e-4f) { sx /= sl; sy /= sl; sz /= sl; }
+			else { sx = 1.0f; sy = 0.0f; sz = 0.0f; }
+
+			// Léger élargissement vers le bas + respiration subtile
+			float wb = R->w * (1.15f + 0.08f * sinf(waterT * 0.7f + R->ph));
+			float wt = R->w * 0.55f;
+			float pts[4][3] = {
+				{ tx - sx * wt, ty - sy * wt, tz - sz * wt }, // haut gauche (v=0)
+				{ tx + sx * wt, ty + sy * wt, tz + sz * wt }, // haut droit  (v=0)
+				{ bx + sx * wb, by + sy * wb, bz + sz * wb }, // bas droit   (v=1)
+				{ bx - sx * wb, by - sy * wb, bz - sz * wb }, // bas gauche  (v=1)
+			};
+			const float uvs[4][2] = { {0,0}, {1,0}, {1,1}, {0,1} };
+			const int idx[6] = { 0, 1, 2, 0, 2, 3 };
+			for (int c = 0; c < 6; c++)
+			{
+				int id = idx[c];
+				vertex* v = &o[n++];
+				v->position[0] = pts[id][0]; v->position[1] = pts[id][1]; v->position[2] = pts[id][2];
+				v->texcoord[0] = uvs[id][0]; v->texcoord[1] = uvs[id][1];
+				v->normal[0] = 0; v->normal[1] = 1; v->normal[2] = 0;
+				v->sway[0] = 0; v->sway[1] = 0;
+			}
+		}
+		GSPGPU_FlushDataCache(o, RAY_VERTS * sizeof(vertex));
+	}
 	(void)moving;
 }
 
@@ -1510,6 +1612,7 @@ static void sceneInit(void)
 	build_props();
 	init_fireflies();
 	build_boat();
+	init_rays();
 	init_crystals();
 
 	vbo = (vertex*)linearAlloc(VBO_VERTS * sizeof(vertex));
@@ -1550,6 +1653,10 @@ static void sceneInit(void)
 	if (!makeGlowTexture(&glow_tex)) svcBreak(USERBREAK_PANIC);
 	C3D_TexSetFilter(&glow_tex, GPU_LINEAR, GPU_LINEAR);
 	C3D_TexSetWrap(&glow_tex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+
+	if (!makeRayTexture(&ray_tex)) svcBreak(USERBREAK_PANIC);
+	C3D_TexSetFilter(&ray_tex, GPU_LINEAR, GPU_LINEAR);
+	C3D_TexSetWrap(&ray_tex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
 
 	if (!makeWaterTexture(&water_tex)) svcBreak(USERBREAK_PANIC);
 	C3D_TexSetFilter(&water_tex, GPU_LINEAR, GPU_LINEAR);
@@ -1977,6 +2084,21 @@ static void sceneRender(float iod)
 				C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, 0.25f, 0.95f, 1.0f, al);
 			C3D_DrawArrays(GPU_TRIANGLES, OFF_SUN, SUN_VERTS);
 		}
+		// Faisceaux volumétriques de lumière (God Rays à travers les arbres)
+		{
+			// Plus intenses à l'aube et au coucher du soleil, doux en journée et bleutés la nuit
+			float golden = 1.0f - clamp01(fabsf(sunElev - 0.18f) * 2.2f);
+			float rayAlpha = (sunElev > -0.05f) ? (0.20f + 0.18f * golden) : 0.11f;
+			C3D_TexBind(0, &ray_tex);
+			C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &camView);
+			C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr,
+			              fminf(cur[12] * 1.15f, 1.0f),
+			              fminf(cur[13] * 1.10f, 1.0f),
+			              fminf(cur[14] * 1.05f, 1.0f),
+			              rayAlpha);
+			C3D_DrawArrays(GPU_TRIANGLES, OFF_RAYS, RAY_VERTS);
+			C3D_TexBind(0, &glow_tex);
+		}
 		C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
 		C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
 	}
@@ -1988,6 +2110,7 @@ static void sceneExit(void)
 	C3D_TexDelete(&sky_tex);
 	C3D_TexDelete(&sun_tex);
 	C3D_TexDelete(&glow_tex);
+	C3D_TexDelete(&ray_tex);
 	C3D_TexDelete(&water_tex);
 	C3D_TexDelete(&water_norm_tex);
 	linearFree(vbo);
