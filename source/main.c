@@ -844,11 +844,12 @@ static void build_sea(void)
 #define NB_CRYSTALS 15
 #define CRYS_VERTS  24
 #define BOAT_MAX    180
-#define NB_RAYS     14
+#define NB_RAYS     20
 #define RAY_VERTS   (NB_RAYS * 6)
 
 typedef struct { float x, z, w, h, ph; } LightRay;
 static LightRay lightRays[NB_RAYS];
+static int      n_rays = 0;
 
 static const float islet_pos[NB_ISLETS][4] = {
 	{  15.5f, -11.0f, 2.4f, 0.95f },
@@ -1103,17 +1104,37 @@ static void build_boat(void)
 
 static void init_rays(void)
 {
-	// 14 faisceaux de lumière placés dans les clairières et entre les arbres de l'île
-	for (int i = 0; i < NB_RAYS; i++)
+	n_rays = 0;
+	// 1) 10 faisceaux sur l'île principale, placés uniquement dans les clairières (loin des troncs/sapins)
+	for (int tries = 0; tries < 500 && n_rays < 10; tries++)
 	{
-		float a = (i + 0.35f * frand()) * (2.0f * M_PI / NB_RAYS);
-		float r = 0.45f + (i % 3) * 0.65f + 0.35f * frand();
-		if (r > ISLE_R * 0.78f) r = ISLE_R * 0.78f;
-		lightRays[i].x  = cosf(a) * r;
-		lightRays[i].z  = sinf(a) * r;
-		lightRays[i].w  = 0.26f + 0.20f * frand();
-		lightRays[i].h  = 1.65f + 0.75f * frand();
-		lightRays[i].ph = frand() * 6.28f;
+		float a = frand() * 2.0f * M_PI, r = 0.35f + sqrtf(frand()) * ISLE_R * 0.72f;
+		float x = cosf(a) * r, z = sinf(a) * r;
+		if (ground(x, z) < 0.12f) continue;
+		bool clear = true;
+		for (int t = 0; t < n_trees; t++)
+		{
+			float dx = x - tinst[t].x, dz = z - tinst[t].z;
+			if (dx * dx + dz * dz < 0.38f * 0.38f) { clear = false; break; }
+		}
+		for (int k = 0; k < n_rays && clear; k++)
+		{
+			float dx = x - lightRays[k].x, dz = z - lightRays[k].z;
+			if (dx * dx + dz * dz < 0.55f * 0.55f) { clear = false; break; }
+		}
+		if (!clear) continue;
+		lightRays[n_rays++] = (LightRay){ x, z, 0.15f + 0.08f * frand(), 1.9f + 0.6f * frand(), frand() * 6.28f };
+	}
+	// 2) 2 faisceaux sur chacun des 5 îlots lointains
+	for (int id = 0; id < NB_ISLETS && n_rays + 2 <= NB_RAYS; id++)
+	{
+		float cx = islet_pos[id][0], cz = islet_pos[id][1], R = islet_pos[id][2];
+		for (int k = 0; k < 2; k++)
+		{
+			float a = k * M_PI + id * 1.1f;
+			float x = cx + cosf(a) * R * 0.25f, z = cz + sinf(a) * R * 0.25f;
+			lightRays[n_rays++] = (LightRay){ x, z, 0.18f, 2.2f, frand() * 6.28f };
+		}
 	}
 }
 
@@ -1504,42 +1525,45 @@ static void gameUpdate(float ix, float iy, float camTurnX, float camTurnY, bool 
 		GSPGPU_FlushDataCache(o, FF_VERTS * sizeof(vertex));
 	}
 
-	// Faisceaux volumétriques de lumière (God Rays orientés selon Lw et face à la caméra)
+	// Faisceaux volumétriques de lumière (God Rays fins dans les clairières de toutes les îles)
 	{
-		// Position caméra dans le monde (pour le billboard cylindrique autour de Lw)
 		float cdist = inBoat ? 2.35f : CAM_DIST;
 		float camWx = firstPerson ? px : (px - sinf(camYaw) * cosf(camPitch) * cdist);
 		float camWy = firstPerson ? (py + 0.21f) : (py + 0.14f + sinf(camPitch) * cdist);
 		float camWz = firstPerson ? pz : (pz + cosf(camYaw) * cosf(camPitch) * cdist);
 
+		// Axe du faisceau : incliné vers le soleil mais relevé pour descendre du ciel sans couper les troncs à l'horizontale
+		float ax[3] = { Lw[0] * 0.55f, fmaxf(Lw[1], 0.75f), Lw[2] * 0.55f };
+		normalize3(ax);
+
 		vertex* o = vbo + OFF_RAYS;
 		int n = 0;
-		for (int i = 0; i < NB_RAYS; i++)
+		for (int i = 0; i < n_rays; i++)
 		{
 			const LightRay* R = &lightRays[i];
-			float bx = R->x, bz = R->z, by = ground(bx, bz) - 0.05f;
-			// Sommet du faisceau : suit exactement la direction du soleil/lune Lw
-			float tx = bx + Lw[0] * R->h;
-			float ty = by + Lw[1] * R->h;
-			float tz = bz + Lw[2] * R->h;
-			// Vecteur de largeur = normalize(cross(Lw, dir_vers_cam))
+			float bx = R->x, bz = R->z, by = world_ground(bx, bz) - 0.04f;
+			float tx = bx + ax[0] * R->h;
+			float ty = by + ax[1] * R->h;
+			float tz = bz + ax[2] * R->h;
 			float mx = (bx + tx) * 0.5f, my = (by + ty) * 0.5f, mz = (bz + tz) * 0.5f;
 			float vx = camWx - mx, vy2 = camWy - my, vz = camWz - mz;
-			float sx = Lw[1] * vz - Lw[2] * vy2;
-			float sy = Lw[2] * vx - Lw[0] * vz;
-			float sz = Lw[0] * vy2 - Lw[1] * vx;
+			float dist = sqrtf(vx * vx + vy2 * vy2 + vz * vz);
+			// Efface les rayons trop proches de la caméra (évite qu'un rayon passe sur un sapin devant le nez)
+			float nearFade = smooth01((dist - 1.15f) / 0.85f);
+			float sx = ax[1] * vz - ax[2] * vy2;
+			float sy = ax[2] * vx - ax[0] * vz;
+			float sz = ax[0] * vy2 - ax[1] * vx;
 			float sl = sqrtf(sx * sx + sy * sy + sz * sz);
 			if (sl > 1e-4f) { sx /= sl; sy /= sl; sz /= sl; }
 			else { sx = 1.0f; sy = 0.0f; sz = 0.0f; }
 
-			// Léger élargissement vers le bas + respiration subtile
-			float wb = R->w * (1.15f + 0.08f * sinf(waterT * 0.7f + R->ph));
-			float wt = R->w * 0.55f;
+			float wb = R->w * (1.25f + 0.06f * sinf(waterT * 0.7f + R->ph)) * nearFade;
+			float wt = R->w * 0.45f * nearFade;
 			float pts[4][3] = {
-				{ tx - sx * wt, ty - sy * wt, tz - sz * wt }, // haut gauche (v=0)
-				{ tx + sx * wt, ty + sy * wt, tz + sz * wt }, // haut droit  (v=0)
-				{ bx + sx * wb, by + sy * wb, bz + sz * wb }, // bas droit   (v=1)
-				{ bx - sx * wb, by - sy * wb, bz - sz * wb }, // bas gauche  (v=1)
+				{ tx - sx * wt, ty - sy * wt, tz - sz * wt },
+				{ tx + sx * wt, ty + sy * wt, tz + sz * wt },
+				{ bx + sx * wb, by + sy * wb, bz + sz * wb },
+				{ bx - sx * wb, by - sy * wb, bz - sz * wb },
 			};
 			const float uvs[4][2] = { {0,0}, {1,0}, {1,1}, {0,1} };
 			const int idx[6] = { 0, 1, 2, 0, 2, 3 };
@@ -1553,7 +1577,7 @@ static void gameUpdate(float ix, float iy, float camTurnX, float camTurnY, bool 
 				v->sway[0] = 0; v->sway[1] = 0;
 			}
 		}
-		GSPGPU_FlushDataCache(o, RAY_VERTS * sizeof(vertex));
+		GSPGPU_FlushDataCache(o, (size_t)n_rays * 6 * sizeof(vertex));
 	}
 	(void)moving;
 }
@@ -2084,20 +2108,24 @@ static void sceneRender(float iod)
 				C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, 0.25f, 0.95f, 1.0f, al);
 			C3D_DrawArrays(GPU_TRIANGLES, OFF_SUN, SUN_VERTS);
 		}
-		// Faisceaux volumétriques de lumière (God Rays à travers les arbres)
+		// Faisceaux volumétriques de lumière : visibles surtout quand on regarde vers le soleil (effet Mie)
 		{
-			// Plus intenses à l'aube et au coucher du soleil, doux en journée et bleutés la nuit
+			// Produit scalaire entre direction de vue (-Z en repère vue) et lumière lv : >0 quand on regarde face au soleil
+			float facing = smooth01((-lv[2] + 0.15f) / 0.85f);
 			float golden = 1.0f - clamp01(fabsf(sunElev - 0.18f) * 2.2f);
-			float rayAlpha = (sunElev > -0.05f) ? (0.20f + 0.18f * golden) : 0.11f;
-			C3D_TexBind(0, &ray_tex);
-			C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &camView);
-			C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr,
-			              fminf(cur[12] * 1.15f, 1.0f),
-			              fminf(cur[13] * 1.10f, 1.0f),
-			              fminf(cur[14] * 1.05f, 1.0f),
-			              rayAlpha);
-			C3D_DrawArrays(GPU_TRIANGLES, OFF_RAYS, RAY_VERTS);
-			C3D_TexBind(0, &glow_tex);
+			float rayAlpha = ((sunElev > -0.05f) ? (0.16f + 0.22f * golden) : 0.10f) * facing;
+			if (rayAlpha > 0.01f && n_rays > 0)
+			{
+				C3D_TexBind(0, &ray_tex);
+				C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &camView);
+				C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr,
+				              fminf(cur[12] * 1.15f, 1.0f),
+				              fminf(cur[13] * 1.10f, 1.0f),
+				              fminf(cur[14] * 1.05f, 1.0f),
+				              rayAlpha);
+				C3D_DrawArrays(GPU_TRIANGLES, OFF_RAYS, n_rays * 6);
+				C3D_TexBind(0, &glow_tex);
+			}
 		}
 		C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
 		C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
