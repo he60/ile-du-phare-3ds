@@ -5,6 +5,7 @@
 #include <math.h>
 #include "vshader_shbin.h"
 #include "wshader_shbin.h"
+#include "audio.h"
 
 #define DISPLAY_TRANSFER_FLAGS \
 	(GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) | \
@@ -1294,6 +1295,7 @@ static void gameUpdate(float ix, float iy, float camTurnX, float camTurnY, bool 
 		inBoat = true;
 		onGround = true; vy = 0.0f;
 		px = boatX; pz = boatZ; py = WATER_Y + 0.08f;
+		audioPlaySplash();
 		jumpDown = false;
 	}
 	else if (jumpDown && inBoat && canLand)
@@ -1301,6 +1303,7 @@ static void gameUpdate(float ix, float iy, float camTurnX, float camTurnY, bool 
 		inBoat = false;
 		px = landX; pz = landZ; py = world_ground(px, pz);
 		vy = 0.0f; onGround = true; boatSpd = 0.0f;
+		audioPlaySplash();
 		jumpDown = false;
 	}
 
@@ -1335,7 +1338,7 @@ static void gameUpdate(float ix, float iy, float camTurnX, float camTurnY, bool 
 	else
 	{
 		// Saut + parapente (maintenir L en l'air en descendant pour planer !)
-		if (jumpDown && onGround) { vy = 1.75f; onGround = false; }
+		if (jumpDown && onGround) { vy = 1.75f; onGround = false; audioPlayJump(); }
 		bool gliding = !onGround && jumpHeld && vy < 0.0f;
 		vy -= (gliding ? 1.1f : 5.2f) * dt;
 		if (gliding && vy < -0.35f) vy = -0.35f;
@@ -1374,7 +1377,8 @@ static void gameUpdate(float ix, float iy, float camTurnX, float camTurnY, bool 
 			crystals[i].got = true;
 			crystals[i].popT = 1.0f;
 			crystalsGot++;
-			if (crystalsGot >= NB_CRYSTALS) gameWon = true;
+			if (crystalsGot >= NB_CRYSTALS) { gameWon = true; audioPlayWin(); }
+			else audioPlayCrystal(crystals[i].nightOnly);
 		}
 	}
 
@@ -2001,6 +2005,7 @@ int main()
 	C3D_RenderTargetSetOutput(targetRight, GFX_TOP, GFX_RIGHT, DISPLAY_TRANSFER_FLAGS);
 
 	sceneInit();
+	audioInit();
 	C3D_CullFace(GPU_CULL_NONE);
 	PrintConsole bottomScreen;
 	consoleInit(GFX_BOTTOM, &bottomScreen);
@@ -2040,7 +2045,8 @@ int main()
 		if (toggleWide)
 		{
 			wideMode = !wideMode;
-			C3D_RenderTargetDelete(targetLeft);
+			audioExit();
+	C3D_RenderTargetDelete(targetLeft);
 			if (targetRight) { C3D_RenderTargetDelete(targetRight); targetRight = NULL; }
 			if (wideMode)
 			{
@@ -2085,6 +2091,8 @@ int main()
 
 		float slider = wideMode ? 0.0f : osGet3DSliderState();
 		float iod = slider * 0.14f;
+
+		audioUpdate(inBoat, sunElev < 0.08f, boatSpd);
 
 		C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
 			// Après FrameBegin : le GPU a fini la frame précédente, on peut réécrire textures et vertices dynamiques
@@ -2181,6 +2189,7 @@ int main()
 		}
 	}
 
+	audioExit();
 	C3D_RenderTargetDelete(targetLeft);
 	if (targetRight) C3D_RenderTargetDelete(targetRight);
 	sceneExit();
