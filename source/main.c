@@ -170,6 +170,11 @@ static float world_ground(float x, float z);
 static bool on_pier(float x, float z) { return fabsf(x) < 0.24f && z >= 2.15f && z <= 2.82f; }
 static bool walkable(float x, float z) { return on_pier(x, z) || world_ground(x, z) > WATER_Y + 0.005f; }
 
+#define NB_TREES 64
+typedef struct { float x, y, z, s, ph; int fol; } TreeInst;
+static TreeInst tinst[NB_TREES];
+static int n_trees = 0;
+
 static void top_vertex(vertex* v, int i, int k)
 {
 	float a = i * 2.0f * M_PI / ILE_SEGMENTS;
@@ -252,11 +257,6 @@ static void build_island(void)
 // ======================= ARBRES (statiques, balancement dans le shader) =======================
 #define TREE_SIDES 6
 #define TREE_VERTS (24 + 2 * TREE_SIDES * 3)
-#define NB_TREES   64
-
-typedef struct { float x, y, z, s, ph; int fol; } TreeInst;
-static TreeInst tinst[NB_TREES];
-static int n_trees = 0;
 static vertex trees[NB_TREES * TREE_VERTS];
 
 static void tv(vertex* v, const TreeInst* T, float lx, float ly, float lz, float nx, float ny, float nz, int col)
