@@ -15,7 +15,7 @@
 typedef struct { float position[3]; float texcoord[2]; float normal[3]; float sway[2]; } vertex;
 
 // Colonnes de la texture-palette 16x8
-enum { C_GRASS, C_GRASS2, C_FOL_D, C_FOL_L, C_ROCK, C_TRUNK, C_SAND, C_SKIN, C_RED, C_WHITE, C_BLUE, C_DEEP };
+enum { C_GRASS, C_GRASS2, C_FOL_D, C_FOL_L, C_ROCK, C_TRUNK, C_SAND, C_SKIN, C_RED, C_WHITE, C_BLUE, C_DEEP, C_ROCK2, C_YELLOW, C_PINK, C_CLOUD };
 
 static float clamp01(float x) { return x < 0 ? 0 : (x > 1 ? 1 : x); }
 static float smooth01(float x) { x = clamp01(x); return x * x * (3.0f - 2.0f * x); }
@@ -369,7 +369,7 @@ static void fillPalTexture(C3D_Tex* tex)
 {
 	static const u32 pal[16] = {
 		0x5AA83CFF, 0x4E9A36FF, 0x2E7A3AFF, 0x3E9A48FF, 0x6B5A4AFF, 0x5B4030FF, 0xE0CC8AFF, 0xF0C8A0FF,
-		0xC84030FF, 0xEEEEEEFF, 0x3050A0FF, 0x103860FF, 0x808080FF, 0x808080FF, 0x808080FF, 0x808080FF };
+		0xC84030FF, 0xEEEEEEFF, 0x3050A0FF, 0x103860FF, 0x8A7E72FF, 0xF8D840FF, 0xF07098FF, 0xF8F8FFFF };
 	u32* px = (u32*)tex->data;
 	for (int y = 0; y < 8; y++)
 		for (int x = 0; x < 16; x++)
@@ -779,6 +779,199 @@ static void build_sea(void)
 	}
 }
 
+// ======================= NUAGES, ÎLOTS, DÉCOR ET LUCIOLES =======================
+#define NB_CLOUDS   18
+#define CLOUD_MAX   (NB_CLOUDS * 5 * 24)
+#define ISLET_MAX   3000
+#define PROP_MAX    5600
+#define NB_FF       45
+#define FF_VERTS    (NB_FF * 6)
+
+static vertex clouds[CLOUD_MAX];
+static int    n_clouds = 0;
+static vertex islets[ISLET_MAX];
+static int    n_islets = 0;
+static vertex props[PROP_MAX];
+static int    n_props = 0;
+
+typedef struct { float x, y, z, ph, spd, rad; } Firefly;
+static Firefly fireflies[NB_FF];
+
+// Ajoute un octaèdre (8 triangles = 24 sommets) orienté selon yaw
+static void add_octa(vertex* out, int* n, int maxv, float cx, float cy, float cz,
+                     float rx, float ry, float rz, float yaw, int col)
+{
+	if (*n + 24 > maxv) return;
+	float c = cosf(yaw), s = sinf(yaw);
+	float pts[6][3] = {
+		{ cx, cy + ry, cz },
+		{ cx, cy - ry, cz },
+		{ cx + c * rx, cy, cz + s * rx },
+		{ cx - s * rz, cy, cz + c * rz },
+		{ cx - c * rx, cy, cz - s * rx },
+		{ cx + s * rz, cy, cz - c * rz },
+	};
+	const float ctr[3] = { cx, cy, cz };
+	const int f[8][3] = {
+		{0,2,3}, {0,3,4}, {0,4,5}, {0,5,2},
+		{1,3,2}, {1,4,3}, {1,5,4}, {1,2,5},
+	};
+	for (int i = 0; i < 8; i++)
+	{
+		flat_tri(&out[*n], pts[f[i][0]], pts[f[i][1]], pts[f[i][2]], col, ctr);
+		*n += 3;
+	}
+}
+
+static void build_clouds(void)
+{
+	n_clouds = 0;
+	for (int i = 0; i < NB_CLOUDS; i++)
+	{
+		float a = (i + 0.5f * frand()) * (2.0f * M_PI / NB_CLOUDS);
+		float dist = 28.0f + 42.0f * frand();
+		float cx = cosf(a) * dist, cz = sinf(a) * dist;
+		float cy = 11.0f + 9.0f * frand();
+		float yaw = frand() * 2.0f * M_PI;
+		int puffs = 3 + (int)(frand() * 2.9f);
+		for (int p = 0; p < puffs; p++)
+		{
+			float ox = (p - (puffs - 1) * 0.5f) * (2.2f + 0.8f * frand());
+			float oz = (frand() - 0.5f) * 2.0f;
+			float oy = (frand() - 0.3f) * 0.8f;
+			float rx = 2.4f + 1.8f * frand();
+			float ry = 0.75f + 0.65f * frand();
+			float rz = 1.8f + 1.4f * frand();
+			add_octa(clouds, &n_clouds, CLOUD_MAX,
+			         cx + cosf(yaw) * ox - sinf(yaw) * oz, cy + oy,
+			         cz + sinf(yaw) * ox + cosf(yaw) * oz,
+			         rx, ry, rz, yaw, C_CLOUD);
+		}
+	}
+}
+
+static void build_islets(void)
+{
+	n_islets = 0;
+	static const float pos[5][4] = {
+		{  15.5f, -11.0f, 2.2f, 0.95f },
+		{ -17.0f,  -8.5f, 2.7f, 1.35f },
+		{  -9.0f,  16.5f, 1.9f, 0.80f },
+		{  19.0f,  13.0f, 3.1f, 1.50f },
+		{  -2.0f, -22.0f, 2.5f, 1.15f },
+	};
+	const int S = 12;
+	for (int id = 0; id < 5; id++)
+	{
+		float cx = pos[id][0], cz = pos[id][1], R = pos[id][2], H = pos[id][3];
+		const float ctr[3] = { cx, -1.5f, cz };
+		float top[3] = { cx, H, cz };
+		for (int i = 0; i < S; i++)
+		{
+			int j = (i + 1) % S;
+			float a0 = i * 2.0f * M_PI / S, a1 = j * 2.0f * M_PI / S;
+			float r0 = R * (0.85f + 0.15f * sinf(i * 2.3f + id));
+			float r1 = R * (0.85f + 0.15f * sinf(j * 2.3f + id));
+			float m0[3] = { cx + cosf(a0) * r0 * 0.55f, H * 0.42f, cz + sinf(a0) * r0 * 0.55f };
+			float m1[3] = { cx + cosf(a1) * r1 * 0.55f, H * 0.42f, cz + sinf(a1) * r1 * 0.55f };
+			float b0[3] = { cx + cosf(a0) * r0,         -0.25f,    cz + sinf(a0) * r0 };
+			float b1[3] = { cx + cosf(a1) * r1,         -0.25f,    cz + sinf(a1) * r1 };
+			if (n_islets + 9 <= ISLET_MAX)
+			{
+				flat_tri(&islets[n_islets], top, m0, m1, (H > 1.2f) ? C_ROCK : C_GRASS2, ctr); n_islets += 3;
+				flat_tri(&islets[n_islets], m0, b0, b1, C_GRASS, ctr); n_islets += 3;
+				flat_tri(&islets[n_islets], m0, b1, m1, C_SAND,  ctr); n_islets += 3;
+			}
+		}
+		// 4 sapins par îlot
+		for (int t = 0; t < 4; t++)
+		{
+			if (n_islets + TREE_VERTS > ISLET_MAX) break;
+			float ta = frand() * 2.0f * M_PI, tr = R * (0.15f + 0.35f * frand());
+			float ty = H * (1.0f - tr / R) * 0.90f;
+			if (ty < WATER_Y + 0.05f) ty = WATER_Y + 0.05f;
+			TreeInst T = { cx + cosf(ta) * tr, ty - 0.02f, cz + sinf(ta) * tr, 0.9f + 0.7f * frand(), frand() * 6.28f, (t & 1) ? C_FOL_D : C_FOL_L };
+			int n = add_trunk(&islets[n_islets], 0, &T);
+			n = add_cone(&islets[n_islets], n, &T, 0.15f, 0.08f, 0.30f);
+			n = add_cone(&islets[n_islets], n, &T, 0.11f, 0.22f, 0.45f);
+			n_islets += n;
+		}
+	}
+}
+
+static void build_props(void)
+{
+	n_props = 0;
+	// 1. Rochers (28)
+	for (int i = 0; i < 28; i++)
+	{
+		float a = frand() * 2.0f * M_PI, r = sqrtf(frand()) * ISLE_R * 0.88f;
+		float x = cosf(a) * r, z = sinf(a) * r, y = ground(x, z);
+		if (y < WATER_Y + 0.02f || x * x + z * z < 0.45f * 0.45f) continue;
+		float s = 0.055f + 0.075f * frand();
+		add_octa(props, &n_props, PROP_MAX, x, y + s * 0.25f, z,
+		         s * (0.9f + 0.4f * frand()), s * (0.55f + 0.35f * frand()), s * (0.8f + 0.4f * frand()),
+		         frand() * 6.28f, (i & 1) ? C_ROCK : C_ROCK2);
+	}
+	// 2. Buissons (34)
+	for (int i = 0; i < 34; i++)
+	{
+		float a = frand() * 2.0f * M_PI, r = sqrtf(frand()) * ISLE_R * 0.82f;
+		float x = cosf(a) * r, z = sinf(a) * r, y = ground(x, z);
+		if (y < 0.11f || x * x + z * z < 0.50f * 0.50f) continue;
+		float s = 0.06f + 0.05f * frand();
+		int col = (i & 1) ? C_FOL_L : C_FOL_D;
+		add_octa(props, &n_props, PROP_MAX, x, y + s * 0.45f, z, s, s * 0.75f, s, frand() * 6.28f, col);
+		add_octa(props, &n_props, PROP_MAX, x + s * 0.6f, y + s * 0.35f, z + s * 0.3f, s * 0.7f, s * 0.55f, s * 0.7f, frand() * 6.28f, col);
+	}
+	// 3. Touffes d'herbe & fleurs colorées qui ondulent au vent (95)
+	for (int i = 0; i < 95; i++)
+	{
+		if (n_props + 18 > PROP_MAX) break;
+		float a = frand() * 2.0f * M_PI, r = sqrtf(frand()) * ISLE_R * 0.82f;
+		float x = cosf(a) * r, z = sinf(a) * r, y = ground(x, z);
+		if (y < 0.11f) continue;
+		float ph = frand() * 6.28f, swx = 0.9f * cosf(ph), swy = 0.9f * sinf(ph);
+		int fcol = (i % 5 == 0) ? C_YELLOW : ((i % 5 == 1) ? C_PINK : ((i % 5 == 2) ? C_WHITE : C_GRASS2));
+		// 3 brins croisés (6 triangles = 18 sommets, mais 3 triangles simples = 9 sommets suffit !)
+		for (int b = 0; b < 3; b++)
+		{
+			float ba = b * (M_PI / 3.0f) + ph, w = 0.028f, h = 0.075f + 0.04f * frand();
+			float dx = cosf(ba) * w, dz = sinf(ba) * w;
+			int col = (b == 0) ? fcol : C_GRASS2;
+			vertex* o = &props[n_props];
+			float pts[3][3] = {
+				{ x - dx, y - 0.01f, z - dz },
+				{ x + dx, y - 0.01f, z + dz },
+				{ x,      y + h,     z      },
+			};
+			for (int q = 0; q < 3; q++)
+			{
+				o[q].position[0] = pts[q][0]; o[q].position[1] = pts[q][1]; o[q].position[2] = pts[q][2];
+				set_uv(&o[q], col);
+				o[q].normal[0] = 0; o[q].normal[1] = 1; o[q].normal[2] = 0;
+				o[q].sway[0] = (q == 2) ? swx : 0.0f;
+				o[q].sway[1] = (q == 2) ? swy : 0.0f;
+			}
+			n_props += 3;
+		}
+	}
+}
+
+static void init_fireflies(void)
+{
+	for (int i = 0; i < NB_FF; i++)
+	{
+		float a = frand() * 2.0f * M_PI, r = 0.3f + sqrtf(frand()) * ISLE_R * 0.78f;
+		fireflies[i].x   = cosf(a) * r;
+		fireflies[i].z   = sinf(a) * r;
+		fireflies[i].y   = ground(fireflies[i].x, fireflies[i].z) + 0.14f + 0.28f * frand();
+		fireflies[i].ph  = frand() * 6.28f;
+		fireflies[i].spd = 0.8f + 1.0f * frand();
+		fireflies[i].rad = 0.10f + 0.16f * frand();
+	}
+}
+
 // ======================= OMBRES (maillage qui épouse le relief) =======================
 #define SH_G      4
 #define SH_VERTS  (SH_G * SH_G * 6)
@@ -795,7 +988,11 @@ static void build_sea(void)
 #define OFF_SEABED  (OFF_SHADOW + NB_SHADOWS * SH_VERTS)
 #define OFF_SEA     (OFF_SEABED + SEABED_VERTS)
 #define OFF_FOAM    (OFF_SEA + SEA_VERTS)
-#define VBO_VERTS   (OFF_FOAM + FOAM_VERTS)
+#define OFF_CLOUDS  (OFF_FOAM + FOAM_VERTS)
+#define OFF_ISLETS  (OFF_CLOUDS + CLOUD_MAX)
+#define OFF_PROPS   (OFF_ISLETS + ISLET_MAX)
+#define OFF_FF      (OFF_PROPS + PROP_MAX)
+#define VBO_VERTS   (OFF_FF + FF_VERTS)
 
 static vertex* vbo;
 
@@ -879,7 +1076,7 @@ static bool  paused = false;
 static float sunElev = 0.0f;   // hauteur du soleil, -1..1
 static float sunDir[3], moonDir[3];   // directions monde (normalisées)
 static float Lw[3] = { 0, 1, 0 };     // direction VERS la lumière (monde)
-static float starYaw = 0.0f, swayT = 0.0f, waterT = 0.0f;
+static float starYaw = 0.0f, swayT = 0.0f, waterT = 0.0f, cloudYaw = 0.0f;
 
 // ---------- Joueur et caméra ----------
 static float px = 0.0f, pz = 0.0f, py = 0.0f, pyaw = 0.0f, walkT = 0.0f;
@@ -899,6 +1096,7 @@ static void sceneUpdate(float speed)
 	updateSkyTexture(&sky_tex);
 	swayT += dt * 1.6f;
 	waterT += dt * 1.9f;
+	cloudYaw += dt * 0.015f;
 
 	float phi = 2.0f * M_PI * (tod - 0.25f);
 	float c = cosf(phi), s = sinf(phi);
@@ -967,6 +1165,41 @@ static void gameUpdate(float ix, float iy, float camTurn, bool run)
 		sh_next = (sh_next + 1) % n_trees;
 	}
 	fill_shadow(NB_TREES, px, pz, 0.5f, 0.24f, Lw);
+
+	// Lucioles : mise à jour billboard uniquement le soir / la nuit
+	float ffVis = clamp01((0.10f - sunElev) * 6.0f);
+	if (ffVis > 0.0f)
+	{
+		// Vecteurs droite et haut de la caméra dans le monde (lignes 0 et 1 de camRot)
+		float rx = camRot.r[0].x, ry = camRot.r[0].y, rz = camRot.r[0].z;
+		float ux = camRot.r[1].x, uy = camRot.r[1].y, uz = camRot.r[1].z;
+		const float q[6][4] = { {-1,-1,0,1}, {1,-1,1,1}, {1,1,1,0}, {-1,-1,0,1}, {1,1,1,0}, {-1,1,0,0} };
+		vertex* o = vbo + OFF_FF;
+		int n = 0;
+		for (int i = 0; i < NB_FF; i++)
+		{
+			const Firefly* F = &fireflies[i];
+			float t = waterT * F->spd + F->ph;
+			float fx = F->x + cosf(t) * F->rad;
+			float fz = F->z + sinf(t * 0.8f) * F->rad;
+			float fy = F->y + 0.07f * sinf(t * 1.7f);
+			// Scintillement individuel
+			float pulse = 0.5f + 0.5f * sinf(t * 2.9f + F->ph);
+			float sz = (0.018f + 0.028f * pulse) * ffVis;
+			for (int c = 0; c < 6; c++)
+			{
+				float sx = q[c][0] * sz, sy = q[c][1] * sz;
+				vertex* v = &o[n++];
+				v->position[0] = fx + rx * sx + ux * sy;
+				v->position[1] = fy + ry * sx + uy * sy;
+				v->position[2] = fz + rz * sx + uz * sy;
+				v->texcoord[0] = q[c][2]; v->texcoord[1] = q[c][3];
+				v->normal[0] = 0; v->normal[1] = 1; v->normal[2] = 0;
+				v->sway[0] = 0; v->sway[1] = 0;
+			}
+		}
+		GSPGPU_FlushDataCache(o, FF_VERTS * sizeof(vertex));
+	}
 	(void)moving;
 }
 
@@ -1019,6 +1252,10 @@ static void sceneInit(void)
 	build_player();
 	build_sky();
 	build_sea();
+	build_clouds();
+	build_islets();
+	build_props();
+	init_fireflies();
 
 	vbo = (vertex*)linearAlloc(VBO_VERTS * sizeof(vertex));
 	memset(vbo, 0, VBO_VERTS * sizeof(vertex));
@@ -1031,6 +1268,9 @@ static void sceneInit(void)
 	memcpy(vbo + OFF_SEABED, seabed, sizeof(seabed));
 	memcpy(vbo + OFF_SEA,    sea,    sizeof(sea));
 	memcpy(vbo + OFF_FOAM,   foam,   sizeof(foam));
+	memcpy(vbo + OFF_CLOUDS, clouds, (size_t)n_clouds * sizeof(vertex));
+	memcpy(vbo + OFF_ISLETS, islets, (size_t)n_islets * sizeof(vertex));
+	memcpy(vbo + OFF_PROPS,  props,  (size_t)n_props  * sizeof(vertex));
 	GSPGPU_FlushDataCache(vbo, VBO_VERTS * sizeof(vertex));
 
 	C3D_BufInfo* bufInfo = C3D_GetBufInfo();
@@ -1198,8 +1438,22 @@ static void sceneRender(void)
 	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_lightClr,     cur[12], cur[13], cur[14], 1.0f);
 	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr,       amb[0], amb[1], amb[2], 1.0f);
 
-	// Terrain complet (dessus + talus sous-marin)
+	// Terrain complet (dessus + talus sous-marin) + Îlots lointains à l'horizon
 	C3D_DrawArrays(GPU_TRIANGLES, OFF_ILE, ILE_VERTS);
+	C3D_DrawArrays(GPU_TRIANGLES, OFF_ISLETS, n_islets);
+
+	// Nuages 3D qui dérivent dans le ciel (éclairés par le soleil / coucher de soleil)
+	{
+		C3D_Mtx cm;
+		Mtx_Copy(&cm, &camRot);
+		Mtx_RotateY(&cm, cloudYaw, true);
+		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &cm);
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr,
+		              fmaxf(cur[9] * 1.4f, 0.22f), fmaxf(cur[10] * 1.4f, 0.22f), fmaxf(cur[11] * 1.5f, 0.28f), 1.0f);
+		C3D_DrawArrays(GPU_TRIANGLES, OFF_CLOUDS, n_clouds);
+		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &camView);
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, amb[0], amb[1], amb[2], 1.0f);
+	}
 
 	// Ombres conformes au relief
 	{
@@ -1215,8 +1469,9 @@ static void sceneRender(void)
 		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr,   amb[0], amb[1], amb[2], 1.0f);
 	}
 
-	// Arbres + Joueur
+	// Arbres + Décor (rochers, buissons, herbes & fleurs au vent) + Joueur
 	C3D_DrawArrays(GPU_TRIANGLES, OFF_TREES, n_trees * TREE_VERTS);
+	C3D_DrawArrays(GPU_TRIANGLES, OFF_PROPS, n_props);
 	{
 		C3D_Mtx m;
 		Mtx_Copy(&m, &camView);
@@ -1264,9 +1519,21 @@ static void sceneRender(void)
 	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_lightClr,     cur[12], cur[13], cur[14], 1.0f);
 	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr,       amb[0], amb[1], amb[2], 1.0f);
 
-	// Île émergée + arbres + joueur réfléchis dans l'océan
+	// Île émergée + îlots + nuages + arbres + décor + joueur réfléchis dans l'océan
 	C3D_DrawArrays(GPU_TRIANGLES, OFF_ILE, ILE_TOP_VERTS);
+	C3D_DrawArrays(GPU_TRIANGLES, OFF_ISLETS, n_islets);
 	C3D_DrawArrays(GPU_TRIANGLES, OFF_TREES, n_trees * TREE_VERTS);
+	C3D_DrawArrays(GPU_TRIANGLES, OFF_PROPS, n_props);
+	{
+		C3D_Mtx cm;
+		Mtx_Copy(&cm, &reflRot);
+		Mtx_RotateY(&cm, cloudYaw, true);
+		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &cm);
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr,
+		              fmaxf(cur[9] * 1.4f, 0.22f), fmaxf(cur[10] * 1.4f, 0.22f), fmaxf(cur[11] * 1.5f, 0.28f), 1.0f);
+		C3D_DrawArrays(GPU_TRIANGLES, OFF_CLOUDS, n_clouds);
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, amb[0], amb[1], amb[2], 1.0f);
+	}
 	{
 		C3D_Mtx m;
 		Mtx_Copy(&m, &reflView);
@@ -1353,6 +1620,17 @@ static void sceneRender(void)
 		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_lightClr, 0.0f, 0.0f, 0.0f, 0.0f);
 		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr,   0.95f, 0.98f, 1.0f, 0.45f * (0.25f + 0.75f * bright));
 		C3D_DrawArrays(GPU_TRIANGLES, OFF_FOAM, FOAM_VERTS);
+
+		// Lucioles lumineuses le soir / la nuit (mélange additif)
+		float ffVis = clamp01((0.10f - sunElev) * 6.0f);
+		if (ffVis > 0.0f)
+		{
+			C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE, GPU_SRC_ALPHA, GPU_ONE);
+			C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &camView);
+			C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, 0.78f, 1.0f, 0.32f, 0.95f * ffVis);
+			C3D_DrawArrays(GPU_TRIANGLES, OFF_FF, FF_VERTS);
+			C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
+		}
 		C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
 	}
 }
