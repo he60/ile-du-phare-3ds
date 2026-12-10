@@ -155,7 +155,8 @@ static float ground(float x, float z)
 	return a * (1 - tz) + b * tz;
 }
 
-static bool walkable(float x, float z) { return ground(x, z) > WATER_Y + 0.005f; }
+static float world_ground(float x, float z);
+static bool walkable(float x, float z) { return world_ground(x, z) > WATER_Y + 0.005f; }
 
 static void top_vertex(vertex* v, int i, int k)
 {
@@ -805,19 +806,61 @@ static void build_sea(void)
 // ======================= NUAGES, ÎLOTS, DÉCOR ET LUCIOLES =======================
 #define NB_CLOUDS   18
 #define CLOUD_MAX   (NB_CLOUDS * 5 * 24)
+#define NB_ISLETS   5
 #define ISLET_MAX   3000
 #define PROP_MAX    5600
 #define NB_FF       45
 #define FF_VERTS    (NB_FF * 6)
-#define NB_CRYSTALS 10
+#define NB_CRYSTALS 15
 #define CRYS_VERTS  24
+#define BOAT_MAX    180
+
+static const float islet_pos[NB_ISLETS][4] = {
+	{  15.5f, -11.0f, 2.4f, 0.95f },
+	{ -17.0f,  -8.5f, 2.9f, 1.35f },
+	{  -9.0f,  16.5f, 2.2f, 0.85f },
+	{  19.0f,  13.0f, 3.2f, 1.50f },
+	{  -2.0f, -22.0f, 2.7f, 1.15f },
+};
+
+static float islet_ground(float x, float z)
+{
+	float best = -1.0f;
+	for (int id = 0; id < NB_ISLETS; id++)
+	{
+		float dx = x - islet_pos[id][0], dz = z - islet_pos[id][1];
+		float R = islet_pos[id][2], H = islet_pos[id][3];
+		float d2 = dx * dx + dz * dz;
+		if (d2 > (R * 1.25f) * (R * 1.25f)) continue;
+		float a = atan2f(dz, dx);
+		float rEdge = R * (0.88f + 0.12f * sinf(3.0f * a + id));
+		float t = sqrtf(d2) / rEdge;
+		if (t >= 1.0f) continue;
+		float h = H * (1.0f - t);
+		if (h > best) best = h;
+	}
+	return best;
+}
+
+static float world_ground(float x, float z)
+{
+	float g = ground(x, z), ig = islet_ground(x, z);
+	return ig > g ? ig : g;
+}
 
 typedef struct { float x, y, z, ph; bool nightOnly, got; float popT; } Crystal;
 static Crystal crystals[NB_CRYSTALS];
 static vertex  crystal_mesh[CRYS_VERTS];
+static vertex  boat_mesh[BOAT_MAX];
+static int     n_boat = 0;
 static int     crystalsGot = 0;
 static float   playTimer = 0.0f;
 static bool    gameWon = false;
+
+// État de la barque
+static float boatX = 0.0f, boatZ = 3.05f, boatYaw = 0.0f, boatSpd = 0.0f;
+static bool  inBoat = false, nearBoat = false, canLand = false;
+static float landX = 0.0f, landZ = 0.0f;
 
 static vertex clouds[CLOUD_MAX];
 static int    n_clouds = 0;
@@ -885,29 +928,22 @@ static void build_clouds(void)
 static void build_islets(void)
 {
 	n_islets = 0;
-	static const float pos[5][4] = {
-		{  15.5f, -11.0f, 2.2f, 0.95f },
-		{ -17.0f,  -8.5f, 2.7f, 1.35f },
-		{  -9.0f,  16.5f, 1.9f, 0.80f },
-		{  19.0f,  13.0f, 3.1f, 1.50f },
-		{  -2.0f, -22.0f, 2.5f, 1.15f },
-	};
-	const int S = 12;
-	for (int id = 0; id < 5; id++)
+	const int S = 16;
+	for (int id = 0; id < NB_ISLETS; id++)
 	{
-		float cx = pos[id][0], cz = pos[id][1], R = pos[id][2], H = pos[id][3];
+		float cx = islet_pos[id][0], cz = islet_pos[id][1], R = islet_pos[id][2], H = islet_pos[id][3];
 		const float ctr[3] = { cx, -1.5f, cz };
 		float top[3] = { cx, H, cz };
 		for (int i = 0; i < S; i++)
 		{
 			int j = (i + 1) % S;
 			float a0 = i * 2.0f * M_PI / S, a1 = j * 2.0f * M_PI / S;
-			float r0 = R * (0.85f + 0.15f * sinf(i * 2.3f + id));
-			float r1 = R * (0.85f + 0.15f * sinf(j * 2.3f + id));
-			float m0[3] = { cx + cosf(a0) * r0 * 0.55f, H * 0.42f, cz + sinf(a0) * r0 * 0.55f };
-			float m1[3] = { cx + cosf(a1) * r1 * 0.55f, H * 0.42f, cz + sinf(a1) * r1 * 0.55f };
-			float b0[3] = { cx + cosf(a0) * r0,         -0.25f,    cz + sinf(a0) * r0 };
-			float b1[3] = { cx + cosf(a1) * r1,         -0.25f,    cz + sinf(a1) * r1 };
+			float r0 = R * (0.88f + 0.12f * sinf(3.0f * a0 + id));
+			float r1 = R * (0.88f + 0.12f * sinf(3.0f * a1 + id));
+			float m0[3] = { cx + cosf(a0) * r0 * 0.55f, H * 0.45f, cz + sinf(a0) * r0 * 0.55f };
+			float m1[3] = { cx + cosf(a1) * r1 * 0.55f, H * 0.45f, cz + sinf(a1) * r1 * 0.55f };
+			float b0[3] = { cx + cosf(a0) * r0,          0.0f,     cz + sinf(a0) * r0 };
+			float b1[3] = { cx + cosf(a1) * r1,          0.0f,     cz + sinf(a1) * r1 };
 			if (n_islets + 9 <= ISLET_MAX)
 			{
 				flat_tri(&islets[n_islets], top, m0, m1, (H > 1.2f) ? C_ROCK : C_GRASS2, ctr); n_islets += 3;
@@ -919,10 +955,11 @@ static void build_islets(void)
 		for (int t = 0; t < 4; t++)
 		{
 			if (n_islets + TREE_VERTS > ISLET_MAX) break;
-			float ta = frand() * 2.0f * M_PI, tr = R * (0.15f + 0.35f * frand());
-			float ty = H * (1.0f - tr / R) * 0.90f;
-			if (ty < WATER_Y + 0.05f) ty = WATER_Y + 0.05f;
-			TreeInst T = { cx + cosf(ta) * tr, ty - 0.02f, cz + sinf(ta) * tr, 0.9f + 0.7f * frand(), frand() * 6.28f, (t & 1) ? C_FOL_D : C_FOL_L };
+			float ta = frand() * 2.0f * M_PI, tr = R * (0.18f + 0.35f * frand());
+			float tx = cx + cosf(ta) * tr, tz = cz + sinf(ta) * tr;
+			float ty = islet_ground(tx, tz);
+			if (ty < WATER_Y + 0.08f) ty = WATER_Y + 0.08f;
+			TreeInst T = { tx, ty - 0.02f, tz, 0.9f + 0.6f * frand(), frand() * 6.28f, (t & 1) ? C_FOL_D : C_FOL_L };
 			int n = add_trunk(&islets[n_islets], 0, &T);
 			n = add_cone(&islets[n_islets], n, &T, 0.15f, 0.08f, 0.30f);
 			n = add_cone(&islets[n_islets], n, &T, 0.11f, 0.22f, 0.45f);
@@ -1004,12 +1041,37 @@ static void init_fireflies(void)
 	}
 }
 
+static void build_boat(void)
+{
+	n_boat = 0;
+	// Coque en bois (avant en -Z, arrière en +Z)
+	add_octa(boat_mesh, &n_boat, BOAT_MAX, 0.0f, 0.04f, 0.0f, 0.16f, 0.07f, 0.34f, 0.0f, C_TRUNK);
+	// Pont / banc clair
+	add_octa(boat_mesh, &n_boat, BOAT_MAX, 0.0f, 0.08f, 0.02f, 0.12f, 0.02f, 0.18f, 0.0f, C_SAND);
+	// Mât en bois
+	add_octa(boat_mesh, &n_boat, BOAT_MAX, 0.0f, 0.32f, -0.02f, 0.015f, 0.26f, 0.015f, 0.0f, C_TRUNK);
+	// Voile triangulaire blanche + fanion rouge
+	const float ctr[3] = { 0.0f, 0.30f, 0.20f };
+	float s0[3] = { 0.0f, 0.56f, -0.02f }, s1[3] = { -0.22f, 0.16f, -0.02f }, s2[3] = { 0.22f, 0.16f, -0.02f };
+	float s3[3] = { 0.0f, 0.36f, -0.10f }; // léger bombé de la voile vers l'avant
+	flat_tri(&boat_mesh[n_boat], s0, s1, s3, C_WHITE, ctr); n_boat += 3;
+	flat_tri(&boat_mesh[n_boat], s0, s3, s2, C_WHITE, ctr); n_boat += 3;
+	flat_tri(&boat_mesh[n_boat], s1, s2, s3, C_WHITE, ctr); n_boat += 3;
+	// Dos de la voile (visible de l'arrière)
+	const float ctrB[3] = { 0.0f, 0.30f, -0.20f };
+	flat_tri(&boat_mesh[n_boat], s0, s3, s1, C_WHITE, ctrB); n_boat += 3;
+	flat_tri(&boat_mesh[n_boat], s0, s2, s3, C_WHITE, ctrB); n_boat += 3;
+	flat_tri(&boat_mesh[n_boat], s1, s3, s2, C_WHITE, ctrB); n_boat += 3;
+	// Petit fanion rouge au sommet du mât
+	add_octa(boat_mesh, &n_boat, BOAT_MAX, 0.0f, 0.58f, 0.04f, 0.015f, 0.025f, 0.06f, 0.0f, C_RED);
+}
+
 static void init_crystals(void)
 {
 	int n = 0;
 	add_octa(crystal_mesh, &n, CRYS_VERTS, 0.0f, 0.0f, 0.0f, 0.075f, 0.155f, 0.075f, 0.0f, C_WHITE);
-	// 7 cristaux solaires (toujours visibles) + 3 cristaux lunaires (visibles la nuit / crépuscule)
-	static const float pos[NB_CRYSTALS][4] = {
+	// 7 solaires + 3 lunaires sur l'île principale + 5 sur les îlots lointains
+	static const float pos[10][4] = {
 		{  1.25f,  0.55f, 0.16f, 0 },
 		{ -1.40f,  0.90f, 0.16f, 0 },
 		{  0.30f, -1.75f, 0.18f, 0 },
@@ -1022,13 +1084,25 @@ static void init_crystals(void)
 		{  0.00f,  0.95f, 0.35f, 1 }, // lunaire en hauteur
 	};
 	crystalsGot = 0; playTimer = 0.0f; gameWon = false;
-	for (int i = 0; i < NB_CRYSTALS; i++)
+	for (int i = 0; i < 10; i++)
 	{
 		crystals[i].x = pos[i][0];
 		crystals[i].z = pos[i][1];
-		crystals[i].y = ground(pos[i][0], pos[i][1]) + pos[i][2];
+		crystals[i].y = world_ground(pos[i][0], pos[i][1]) + pos[i][2];
 		crystals[i].ph = i * 0.9f;
 		crystals[i].nightOnly = pos[i][3] > 0.5f;
+		crystals[i].got = false;
+		crystals[i].popT = 0.0f;
+	}
+	// 1 cristal au sommet de chacun des 5 îlots lointains (les 2 derniers sont lunaires !)
+	for (int id = 0; id < NB_ISLETS; id++)
+	{
+		int i = 10 + id;
+		crystals[i].x = islet_pos[id][0];
+		crystals[i].z = islet_pos[id][1];
+		crystals[i].y = islet_pos[id][3] + 0.20f;
+		crystals[i].ph = i * 1.1f;
+		crystals[i].nightOnly = (id >= 3);
 		crystals[i].got = false;
 		crystals[i].popT = 0.0f;
 	}
@@ -1055,7 +1129,8 @@ static void init_crystals(void)
 #define OFF_PROPS   (OFF_ISLETS + ISLET_MAX)
 #define OFF_FF      (OFF_PROPS + PROP_MAX)
 #define OFF_CRYSTAL (OFF_FF + FF_VERTS)
-#define VBO_VERTS   (OFF_CRYSTAL + CRYS_VERTS)
+#define OFF_BOAT    (OFF_CRYSTAL + CRYS_VERTS)
+#define VBO_VERTS   (OFF_BOAT + BOAT_MAX)
 
 static vertex* vbo;
 
@@ -1079,7 +1154,7 @@ static void fill_shadow(int idx, float px, float pz, float scale, float h, const
 			vertex* v = &g[j * (SH_G + 1) + i];
 			v->position[0] = cx + dx * A * gu - dz * B * gv;
 			v->position[2] = cz + dz * A * gu + dx * B * gv;
-			v->position[1] = ground(v->position[0], v->position[2]) + 0.035f;
+			v->position[1] = world_ground(v->position[0], v->position[2]) + 0.035f;
 			v->texcoord[0] = (gu + 1.0f) * 0.5f; v->texcoord[1] = (gv + 1.0f) * 0.5f;
 			v->normal[0] = 0; v->normal[1] = 1; v->normal[2] = 0;
 			v->sway[0] = 0; v->sway[1] = 0;
@@ -1194,34 +1269,96 @@ static void gameUpdate(float ix, float iy, float camTurnX, float camTurnY, bool 
 	float fx = sinf(camYaw), fz = -cosf(camYaw);
 	float rx = cosf(camYaw), rz =  sinf(camYaw);
 
-	// Saut + parapente (maintenir L en l'air en descendant pour planer !)
-	if (jumpDown && onGround) { vy = 1.75f; onGround = false; }
-	bool gliding = !onGround && jumpHeld && vy < 0.0f;
-	vy -= (gliding ? 1.1f : 5.2f) * dt;
-	if (gliding && vy < -0.35f) vy = -0.35f;
-
 	float mx = rx * ix + fx * iy, mz = rz * ix + fz * iy;
 	float mag = sqrtf(mx * mx + mz * mz);
 	bool moving = mag > 0.05f;
-	if (moving)
-	{
-		if (mag > 1.0f) { mx /= mag; mz /= mag; mag = 1.0f; }
-		float spd = (gliding ? 1.15f : (run ? 0.95f : 0.48f)) * dt;
-		float nx = px + mx * spd, nz = pz + mz * spd;
-		if (walkable(nx, pz)) px = nx;
-		if (walkable(px, nz)) pz = nz;
+	if (moving && mag > 1.0f) { mx /= mag; mz /= mag; mag = 1.0f; }
 
-		float target = firstPerson ? -camYaw : atan2f(-mx, -mz);
-		float d = target - pyaw;
-		while (d >  M_PI) d -= 2.0f * M_PI;
-		while (d < -M_PI) d += 2.0f * M_PI;
-		pyaw += d * clamp01(dt * 12.0f);
-		if (onGround) walkT += dt * (run ? 14.0f : 9.0f);
+	// Proximité de la barque / possibilité de débarquer sur une plage
+	float bdx = px - boatX, bdz = pz - boatZ;
+	nearBoat = !inBoat && (bdx * bdx + bdz * bdz < 0.85f * 0.85f);
+	canLand = false;
+	if (inBoat)
+	{
+		for (int a = 0; a < 12; a++)
+		{
+			float ang = a * (2.0f * M_PI / 12.0f);
+			float tx = boatX + cosf(ang) * 0.65f, tz = boatZ + sinf(ang) * 0.65f;
+			if (walkable(tx, tz)) { canLand = true; landX = tx; landZ = tz; break; }
+		}
 	}
 
-	py += vy * dt;
-	float gy = ground(px, pz);
-	if (py <= gy) { py = gy; vy = 0.0f; onGround = true; }
+	// Bouton L : monter en barque, débarquer sur une île, ou sauter/parapente à pied
+	if (jumpDown && nearBoat)
+	{
+		inBoat = true;
+		onGround = true; vy = 0.0f;
+		px = boatX; pz = boatZ; py = WATER_Y + 0.08f;
+		jumpDown = false;
+	}
+	else if (jumpDown && inBoat && canLand)
+	{
+		inBoat = false;
+		px = landX; pz = landZ; py = world_ground(px, pz);
+		vy = 0.0f; onGround = true; boatSpd = 0.0f;
+		jumpDown = false;
+	}
+
+	if (inBoat)
+	{
+		// Navigation en barque sur l'océan
+		float maxSpd = run ? 3.8f : 2.1f;
+		if (moving)
+		{
+			boatSpd += (maxSpd * mag - boatSpd) * clamp01(dt * 4.5f);
+			float target = atan2f(-mx, -mz), d = target - boatYaw;
+			while (d >  M_PI) d -= 2.0f * M_PI;
+			while (d < -M_PI) d += 2.0f * M_PI;
+			boatYaw += d * clamp01(dt * 5.0f);
+		}
+		else
+		{
+			boatSpd *= fmaxf(0.0f, 1.0f - dt * 3.0f);
+		}
+		float bfx = -sinf(boatYaw), bfz = -cosf(boatYaw);
+		float nx = boatX + bfx * boatSpd * dt, nz = boatZ + bfz * boatSpd * dt;
+		// Reste sur la mer (rayon < 32) et ne rentre pas dans les îles
+		if (nx * nx + nz * nz < 32.0f * 32.0f)
+		{
+			if (world_ground(nx, boatZ) <= WATER_Y + 0.02f) boatX = nx;
+			if (world_ground(boatX, nz) <= WATER_Y + 0.02f) boatZ = nz;
+		}
+		px = boatX; pz = boatZ;
+		py = WATER_Y + 0.09f + 0.012f * sinf(waterT * 1.6f);
+		pyaw = boatYaw;
+	}
+	else
+	{
+		// Saut + parapente (maintenir L en l'air en descendant pour planer !)
+		if (jumpDown && onGround) { vy = 1.75f; onGround = false; }
+		bool gliding = !onGround && jumpHeld && vy < 0.0f;
+		vy -= (gliding ? 1.1f : 5.2f) * dt;
+		if (gliding && vy < -0.35f) vy = -0.35f;
+
+		if (moving)
+		{
+			float spd = (gliding ? 1.15f : (run ? 0.95f : 0.48f)) * dt;
+			float nx = px + mx * spd, nz = pz + mz * spd;
+			if (walkable(nx, pz)) px = nx;
+			if (walkable(px, nz)) pz = nz;
+
+			float target = firstPerson ? -camYaw : atan2f(-mx, -mz);
+			float d = target - pyaw;
+			while (d >  M_PI) d -= 2.0f * M_PI;
+			while (d < -M_PI) d += 2.0f * M_PI;
+			pyaw += d * clamp01(dt * 12.0f);
+			if (onGround) walkT += dt * (run ? 14.0f : 9.0f);
+		}
+
+		py += vy * dt;
+		float gy = world_ground(px, pz);
+		if (py <= gy) { py = gy; vy = 0.0f; onGround = true; }
+	}
 
 	// Collecte des cristaux + chrono
 	if (!gameWon) playTimer += dt;
@@ -1241,14 +1378,15 @@ static void gameUpdate(float ix, float iy, float camTurnX, float camTurnY, bool 
 		}
 	}
 
-	float bob = onGround ? (0.010f * fabsf(sinf(walkT))) : 0.0f;
+	float bob = (!inBoat && onGround) ? (0.010f * fabsf(sinf(walkT))) : 0.0f;
+	float cdist = inBoat ? 2.35f : CAM_DIST;
 	Mtx_Identity(&camView);
 	if (!firstPerson)
 	{
-		Mtx_Translate(&camView, 0.0f, 0.0f, -CAM_DIST, true);
+		Mtx_Translate(&camView, 0.0f, 0.0f, -cdist, true);
 		Mtx_RotateX(&camView, camPitch, true);
 		Mtx_RotateY(&camView, camYaw, true);
-		Mtx_Translate(&camView, -px, -(py + 0.14f), -pz, true);
+		Mtx_Translate(&camView, -px, -(py + (inBoat ? 0.25f : 0.14f)), -pz, true);
 	}
 	else
 	{
@@ -1360,6 +1498,7 @@ static void sceneInit(void)
 	build_islets();
 	build_props();
 	init_fireflies();
+	build_boat();
 	init_crystals();
 
 	vbo = (vertex*)linearAlloc(VBO_VERTS * sizeof(vertex));
@@ -1377,6 +1516,7 @@ static void sceneInit(void)
 	memcpy(vbo + OFF_ISLETS, islets, (size_t)n_islets * sizeof(vertex));
 	memcpy(vbo + OFF_PROPS,  props,  (size_t)n_props  * sizeof(vertex));
 	memcpy(vbo + OFF_CRYSTAL, crystal_mesh, sizeof(crystal_mesh));
+	memcpy(vbo + OFF_BOAT,    boat_mesh, (size_t)n_boat * sizeof(vertex));
 	GSPGPU_FlushDataCache(vbo, VBO_VERTS * sizeof(vertex));
 
 	C3D_BufInfo* bufInfo = C3D_GetBufInfo();
@@ -1622,6 +1762,18 @@ static void sceneRender(float iod)
 		C3D_DrawArrays(GPU_TRIANGLES, OFF_PLAYER, n_player);
 	}
 
+	// Barque (tangage sur les vagues)
+	{
+		C3D_Mtx bm;
+		Mtx_Copy(&bm, &camView);
+		float by = WATER_Y + 0.012f * sinf(waterT * 1.6f);
+		Mtx_Translate(&bm, boatX, by, boatZ, true);
+		Mtx_RotateY(&bm, boatYaw, true);
+		Mtx_RotateZ(&bm, 0.05f * sinf(waterT * 1.9f), true);
+		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &bm);
+		C3D_DrawArrays(GPU_TRIANGLES, OFF_BOAT, n_boat);
+	}
+
 	// Cristaux lumineux
 	drawCrystals(&camView, amb);
 
@@ -1688,6 +1840,17 @@ static void sceneRender(float iod)
 		C3D_DrawArrays(GPU_TRIANGLES, OFF_PLAYER, n_player);
 	}
 
+	// Barque réfléchie
+	{
+		C3D_Mtx bm;
+		Mtx_Copy(&bm, &reflView);
+		float by = WATER_Y + 0.012f * sinf(waterT * 1.6f);
+		Mtx_Translate(&bm, boatX, by, boatZ, true);
+		Mtx_RotateY(&bm, boatYaw, true);
+		Mtx_RotateZ(&bm, 0.05f * sinf(waterT * 1.9f), true);
+		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &bm);
+		C3D_DrawArrays(GPU_TRIANGLES, OFF_BOAT, n_boat);
+	}
 	drawCrystals(&reflView, amb);
 
 	// 5. --- Surface d'eau "RTX" : Fragment Lighting + Normal Map 128x128 + Fresnel + Spéculaire ---
@@ -1945,39 +2108,56 @@ int main()
 		if (now - lastMap >= 250)
 		{
 			consoleSelect(&bottomScreen);
-			// Mini-carte radar de l'île (15x11 à droite, colonnes 24..38, lignes 1..11)
+			// Mini-carte adaptative : zoom île principale à pied dessus, ou carte maritime de l'archipel en mer/îlots
 			const int MW = 15, MH = 11;
+			bool archipel = inBoat || (px * px + pz * pz > 4.0f * 4.0f);
+			float range = archipel ? 24.0f : 3.4f;
 			bool isNight = sunElev < 0.08f;
-			int pGX = (int)((px / 3.4f + 1.0f) * 0.5f * (MW - 1) + 0.5f);
-			int pGZ = (int)((pz / 3.4f + 1.0f) * 0.5f * (MH - 1) + 0.5f);
-			// Flèche directionnelle selon la caméra
+			int pGX = (int)((px / range + 1.0f) * 0.5f * (MW - 1) + 0.5f);
+			int pGZ = (int)((pz / range + 1.0f) * 0.5f * (MH - 1) + 0.5f);
+			int bGX = (int)((boatX / range + 1.0f) * 0.5f * (MW - 1) + 0.5f);
+			int bGZ = (int)((boatZ / range + 1.0f) * 0.5f * (MH - 1) + 0.5f);
 			float ang = fmodf(camYaw, 2.0f * M_PI); if (ang < 0) ang += 2.0f * M_PI;
 			char pCh = (ang < 0.78f || ang > 5.50f) ? '^' : (ang < 2.35f ? '>' : (ang < 3.93f ? 'v' : '<'));
 			for (int my = 0; my < MH; my++)
 			{
 				char row[16];
-				float wz = ((float)my / (MH - 1) * 2.0f - 1.0f) * 3.4f;
+				float wz = ((float)my / (MH - 1) * 2.0f - 1.0f) * range;
 				for (int mx = 0; mx < MW; mx++)
 				{
-					float wx = ((float)mx / (MW - 1) * 2.0f - 1.0f) * 3.4f;
+					float wx = ((float)mx / (MW - 1) * 2.0f - 1.0f) * range;
 					row[mx] = walkable(wx, wz) ? '.' : '~';
+				}
+				if (archipel)
+				{
+					// Affiche les 5 îlots même s'ils sont petits sur la grille 15x11
+					for (int id = 0; id < NB_ISLETS; id++)
+					{
+						int ix2 = (int)((islet_pos[id][0] / range + 1.0f) * 0.5f * (MW - 1) + 0.5f);
+						int iz2 = (int)((islet_pos[id][1] / range + 1.0f) * 0.5f * (MH - 1) + 0.5f);
+						if (iz2 == my && ix2 >= 0 && ix2 < MW) row[ix2] = '#';
+					}
 				}
 				for (int c = 0; c < NB_CRYSTALS; c++)
 				{
 					if (crystals[c].got) continue;
 					if (crystals[c].nightOnly && !isNight) continue;
-					int cx = (int)((crystals[c].x / 3.4f + 1.0f) * 0.5f * (MW - 1) + 0.5f);
-					int cz = (int)((crystals[c].z / 3.4f + 1.0f) * 0.5f * (MH - 1) + 0.5f);
+					int cx = (int)((crystals[c].x / range + 1.0f) * 0.5f * (MW - 1) + 0.5f);
+					int cz = (int)((crystals[c].z / range + 1.0f) * 0.5f * (MH - 1) + 0.5f);
 					if (cz == my && cx >= 0 && cx < MW) row[cx] = crystals[c].nightOnly ? 'o' : '*';
 				}
+				if (!inBoat && my == bGZ && bGX >= 0 && bGX < MW) row[bGX] = 'B';
 				if (my == pGZ && pGX >= 0 && pGX < MW) row[pGX] = pCh;
 				row[MW] = '\0';
 				printf("\x1b[%d;24H%s", my + 1, row);
 			}
 			printf("\x1b[13;1HCristaux: %2d/%d  Temps: %02d:%02d%s\x1b[K",
 			       crystalsGot, NB_CRYSTALS, (int)playTimer / 60, (int)playTimer % 60,
-			       gameWon ? "  GAGNE!" : "");
-			printf("\x1b[14;1H(*: solaire  o: lunaire la nuit)\x1b[K");
+			       gameWon ? " GAGNE!" : "");
+			if (nearBoat)      printf("\x1b[14;1H>> Appuie sur L: MONTER EN BARQUE <<\x1b[K");
+			else if (canLand)  printf("\x1b[14;1H>> Appuie sur L: DEBARQUER ICI <<\x1b[K");
+			else if (inBoat)   printf("\x1b[14;1HEn mer (B=barque, #=ilots, *=cristal)\x1b[K");
+			else               printf("\x1b[14;1H(B: barque plage  *: sol  o: nuit)\x1b[K");
 			lastMap = now;
 		}
 
