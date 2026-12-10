@@ -1,4 +1,4 @@
-﻿#include <3ds.h>
+#include <3ds.h>
 #include <citro3d.h>
 #include <string.h>
 #include <stdio.h>
@@ -14,10 +14,20 @@
 typedef struct { float position[3]; float texcoord[2]; float normal[3]; float sway[2]; } vertex;
 
 // Colonnes de la texture-palette 16x8
-enum { C_GRASS, C_GRASS2, C_FOL_D, C_FOL_L, C_ROCK, C_TRUNK, C_SAND, C_SKIN, C_RED, C_WHITE, C_BLUE };
+enum { C_GRASS, C_GRASS2, C_FOL_D, C_FOL_L, C_ROCK, C_TRUNK, C_SAND, C_SKIN, C_RED, C_WHITE, C_BLUE, C_DEEP };
 
 static float clamp01(float x) { return x < 0 ? 0 : (x > 1 ? 1 : x); }
 static float smooth01(float x) { x = clamp01(x); return x * x * (3.0f - 2.0f * x); }
+
+// Saturation globale (compense les écrans ternes de la 3DS) : 1.0 = couleurs d'origine
+static float sat = 1.35f;
+
+// Sature un triplet (r,g,b) déjà normalisé 0..1 autour de sa luminance
+static void sat3(float* c, float s)
+{
+	float l = 0.299f * c[0] + 0.587f * c[1] + 0.114f * c[2];
+	for (int i = 0; i < 3; i++) c[i] = clamp01(l + (c[i] - l) * s);
+}
 
 static void normalize3(float* v)
 {
@@ -60,10 +70,11 @@ static void flat_tri(vertex* o, const float* p0, const float* p1, const float* p
 
 // ======================= TERRAIN =======================
 #define ISLE_R        3.2f      // rayon moyen de l'île
-#define ISLE_DEPTH    2.3f      // profondeur de la pointe de rocher
+#define WATER_Y       0.045f    // niveau de la mer
+#define SEABED_Y     -0.45f     // profondeur du fond marin
 #define ILE_SEGMENTS  64
 #define RINGS         20
-#define ILE_VERTS     (ILE_SEGMENTS * (6 * RINGS + 6))
+#define ILE_VERTS     (ILE_SEGMENTS * (6 * RINGS + 3))
 
 static vertex ile[ILE_VERTS];
 static float  rtab[ILE_SEGMENTS];
@@ -125,7 +136,7 @@ static float ground(float x, float z)
 	return a * (1 - tz) + b * tz;
 }
 
-static bool walkable(float x, float z) { return ground(x, z) > 0.03f; }
+static bool walkable(float x, float z) { return ground(x, z) > WATER_Y + 0.005f; }
 
 static void top_vertex(vertex* v, int i, int k)
 {
@@ -154,20 +165,19 @@ static void top_tri(int* n, int i0, int k0, int i1, int k1, int i2, int k2)
 	for (int q = 0; q < 3; q++) { set_uv(&t[q], col); ile[(*n)++] = t[q]; }
 }
 
-static void mid_pos(int i, float* p)
+static void shelf_pos(int i, float* p)
 {
 	float a = i * 2.0f * M_PI / ILE_SEGMENTS;
-	float r = 0.55f * rayon(i) * (0.92f + 0.08f * sinf(i * 1.9f));
+	float r = 1.32f * rayon(i);
 	p[0] = cosf(a) * r;
-	p[1] = -0.9f - 0.18f * sinf(i * 2.7f);
+	p[1] = SEABED_Y;
 	p[2] = sinf(a) * r;
 }
 
 static void build_island(void)
 {
 	int n = 0;
-	const float apex[3] = { 0.0f, -ISLE_DEPTH, 0.0f };
-	const float ctr[3]  = { 0.0f, -0.8f, 0.0f };
+	const float ctr[3] = { 0.0f, -2.0f, 0.0f };
 	for (int i = 0; i < ILE_SEGMENTS; i++)
 	{
 		int j = (i + 1) % ILE_SEGMENTS;
@@ -179,14 +189,13 @@ static void build_island(void)
 			top_tri(&n, i, k, j, k + 1, j, k);
 		}
 
-		// Dessous : rocher à facettes (bord -> anneau intermédiaire -> pointe)
+		// Talus sous-marin : la plage descend en pente douce sous la mer jusqu'au fond
 		vertex ra, rb;
 		top_vertex(&ra, i, RINGS); top_vertex(&rb, j, RINGS);
-		float ma[3], mb[3];
-		mid_pos(i, ma); mid_pos(j, mb);
-		flat_tri(&ile[n], ra.position, rb.position, mb, C_ROCK, ctr);   n += 3;
-		flat_tri(&ile[n], ra.position, mb, ma, C_ROCK, ctr);            n += 3;
-		flat_tri(&ile[n], ma, mb, apex, C_ROCK, ctr);                   n += 3;
+		float sa[3], sb[3];
+		shelf_pos(i, sa); shelf_pos(j, sb);
+		flat_tri(&ile[n], ra.position, rb.position, sb, C_SAND, ctr); n += 3;
+		flat_tri(&ile[n], ra.position, sb, sa, C_SAND, ctr);          n += 3;
 	}
 }
 
@@ -340,19 +349,31 @@ static void initMorton(void)
 }
 
 // 16x8 : chaque colonne est une couleur (les lignes sont identiques)
+static void fillPalTexture(C3D_Tex* tex);
+
 static bool makeTexture(C3D_Tex* tex)
 {
 	if (!C3D_TexInit(tex, 16, 8, GPU_RGBA8))
 		return false;
+	fillPalTexture(tex);
+	return true;
+}
+
+static void fillPalTexture(C3D_Tex* tex)
+{
 	static const u32 pal[16] = {
 		0x5AA83CFF, 0x4E9A36FF, 0x2E7A3AFF, 0x3E9A48FF, 0x6B5A4AFF, 0x5B4030FF, 0xE0CC8AFF, 0xF0C8A0FF,
-		0xC84030FF, 0xEEEEEEFF, 0x3050A0FF, 0x808080FF, 0x808080FF, 0x808080FF, 0x808080FF, 0x808080FF };
+		0xC84030FF, 0xEEEEEEFF, 0x3050A0FF, 0x103860FF, 0x808080FF, 0x808080FF, 0x808080FF, 0x808080FF };
 	u32* px = (u32*)tex->data;
 	for (int y = 0; y < 8; y++)
 		for (int x = 0; x < 16; x++)
-			px[(x / 8) * 64 + morton8[(y & 7) * 8 + (x & 7)]] = pal[x];
+		{
+			float c[3] = { ((pal[x] >> 24) & 255) / 255.0f, ((pal[x] >> 16) & 255) / 255.0f, ((pal[x] >> 8) & 255) / 255.0f };
+			sat3(c, sat);
+			px[(x / 8) * 64 + morton8[(y & 7) * 8 + (x & 7)]] =
+				((u32)(c[0] * 255) << 24) | ((u32)(c[1] * 255) << 16) | ((u32)(c[2] * 255) << 8) | 0xFF;
+		}
 	GSPGPU_FlushDataCache(tex->data, tex->size);
-	return true;
 }
 
 // ======================= CIEL : palette selon l'heure =======================
@@ -386,6 +407,15 @@ static void sample_sky(float tod)
 	float s = smooth01((tod - sky_keys[i].t) / (sky_keys[i + 1].t - sky_keys[i].t));
 	for (int k = 0; k < 15; k++)
 		cur[k] = sky_keys[i].c[k] + (sky_keys[i + 1].c[k] - sky_keys[i].c[k]) * s;
+	// Saturation : ciel (0-255) puis ambiance et lumière (0-1)
+	for (int k = 0; k < 9; k += 3)
+	{
+		float c[3] = { cur[k] / 255.0f, cur[k + 1] / 255.0f, cur[k + 2] / 255.0f };
+		sat3(c, sat);
+		cur[k] = c[0] * 255.0f; cur[k + 1] = c[1] * 255.0f; cur[k + 2] = c[2] * 255.0f;
+	}
+	sat3(&cur[9], sat);
+	sat3(&cur[12], sat);
 	clearColor = ((u32)cur[0] << 24) | ((u32)cur[1] << 16) | ((u32)cur[2] << 8) | 0xFF;
 }
 
@@ -523,6 +553,142 @@ static bool makeSunTexture(C3D_Tex* tex)
 	return true;
 }
 
+// ======================= MER, FOND MARIN ET ÉCUME =======================
+#define SEA_R         95.0f
+#define SEA_SEG       48
+#define SEA_RINGS     22
+#define SEA_VERTS     (SEA_SEG * SEA_RINGS * 6)
+#define SEABED_SEG    32
+#define SEABED_VERTS  (SEABED_SEG * 3)
+#define FOAM_VERTS    (ILE_SEGMENTS * 6)
+
+static vertex sea[SEA_VERTS];
+static vertex seabed[SEABED_VERTS];
+static vertex foam[FOAM_VERTS];
+static C3D_Tex water_tex;
+static C3D_FogLut fog_lut;
+
+static void fillWaterTexture(C3D_Tex* tex)
+{
+	u32* px = (u32*)tex->data;
+	for (int y = 0; y < 64; y++)
+	{
+		float v = y * (2.0f * M_PI / 64.0f);
+		for (int x = 0; x < 64; x++)
+		{
+			float u = x * (2.0f * M_PI / 64.0f);
+			float w = 0.5f
+				+ 0.22f * sinf(2.0f * u + v) * cosf(u - 2.0f * v)
+				+ 0.16f * sinf(3.0f * u - 2.0f * v + 1.2f)
+				+ 0.12f * cosf(4.0f * u + 3.0f * v);
+			float crest = smooth01((w - 0.64f) / 0.30f);
+			float c[3] = {
+				0.10f + 0.16f * w + 0.36f * crest,
+				0.50f + 0.18f * w + 0.28f * crest,
+				0.74f + 0.14f * w + 0.18f * crest
+			};
+			sat3(c, sat);
+			u32 col = ((u32)(c[0] * 255) << 24) | ((u32)(c[1] * 255) << 16) | ((u32)(c[2] * 255) << 8) | 0xFF;
+			px[((y / 8) * 8 + (x / 8)) * 64 + morton8[(y & 7) * 8 + (x & 7)]] = col;
+		}
+	}
+	GSPGPU_FlushDataCache(tex->data, tex->size);
+}
+
+static bool makeWaterTexture(C3D_Tex* tex)
+{
+	if (!C3D_TexInit(tex, 64, 64, GPU_RGBA8))
+		return false;
+	fillWaterTexture(tex);
+	return true;
+}
+
+static void sea_vertex(vertex* v, int i, int k)
+{
+	float a = i * 2.0f * M_PI / SEA_SEG;
+	float t = (float)k / SEA_RINGS;
+	float r = 1.8f + (SEA_R - 1.8f) * powf(t, 2.6f);
+	float x = cosf(a) * r, z = sinf(a) * r;
+	float ph = x * 1.3f + z * 1.0f + 0.6f * sinf(x * 0.45f - z * 0.45f);
+	// Normale légèrement inclinée pour faire scintiller les vagues au soleil
+	float n[3] = { -0.10f * cosf(ph), 1.0f, -0.08f * cosf(ph) };
+	normalize3(n);
+	v->position[0] = x; v->position[1] = WATER_Y; v->position[2] = z;
+	v->texcoord[0] = x * 0.40f; v->texcoord[1] = z * 0.40f;
+	v->normal[0] = n[0]; v->normal[1] = n[1]; v->normal[2] = n[2];
+	// Amplitude des vagues amortie très loin pour éviter le scintillement à l'horizon
+	float w = 1.0f - 0.6f * t;
+	v->sway[0] = w * cosf(ph);
+	v->sway[1] = w * sinf(ph);
+}
+
+static void build_sea(void)
+{
+	// 1. Fond marin opaque (évite de voir le ciel sous l'eau semi-transparente)
+	int n = 0;
+	for (int i = 0; i < SEABED_SEG; i++)
+	{
+		float a0 = i * 2.0f * M_PI / SEABED_SEG, a1 = (i + 1) * 2.0f * M_PI / SEABED_SEG;
+		float p[3][3] = {
+			{ 0.0f, SEABED_Y, 0.0f },
+			{ cosf(a0) * SEA_R, SEABED_Y, sinf(a0) * SEA_R },
+			{ cosf(a1) * SEA_R, SEABED_Y, sinf(a1) * SEA_R },
+		};
+		for (int q = 0; q < 3; q++)
+		{
+			vertex* v = &seabed[n++];
+			v->position[0] = p[q][0]; v->position[1] = p[q][1]; v->position[2] = p[q][2];
+			set_uv(v, C_DEEP);
+			v->normal[0] = 0; v->normal[1] = 1; v->normal[2] = 0;
+			v->sway[0] = 0; v->sway[1] = 0;
+		}
+	}
+
+	// 2. Surface animée de la mer
+	n = 0;
+	for (int i = 0; i < SEA_SEG; i++)
+	{
+		int j = (i + 1) % SEA_SEG;
+		for (int k = 0; k < SEA_RINGS; k++)
+		{
+			sea_vertex(&sea[n++], i, k);
+			sea_vertex(&sea[n++], i, k + 1);
+			sea_vertex(&sea[n++], j, k + 1);
+			sea_vertex(&sea[n++], i, k);
+			sea_vertex(&sea[n++], j, k + 1);
+			sea_vertex(&sea[n++], j, k);
+		}
+	}
+
+	// 3. Ruban d'écume qui épouse le contour de l'île (u=0.5, v=0..1 dans sun_tex = bande douce)
+	n = 0;
+	for (int i = 0; i < ILE_SEGMENTS; i++)
+	{
+		int j = (i + 1) % ILE_SEGMENTS;
+		float a0 = i * 2.0f * M_PI / ILE_SEGMENTS, a1 = j * 2.0f * M_PI / ILE_SEGMENTS;
+		float r0 = rayon(i), r1 = rayon(j);
+		float r0i = r0 * 0.87f, r0o = r0 * 1.03f;
+		float r1i = r1 * 0.87f, r1o = r1 * 1.03f;
+		float pts[4][3] = {
+			{ cosf(a0) * r0i, WATER_Y + 0.010f, sinf(a0) * r0i },
+			{ cosf(a0) * r0o, WATER_Y + 0.010f, sinf(a0) * r0o },
+			{ cosf(a1) * r1o, WATER_Y + 0.010f, sinf(a1) * r1o },
+			{ cosf(a1) * r1i, WATER_Y + 0.010f, sinf(a1) * r1i },
+		};
+		float vuv[4] = { 0.0f, 1.0f, 1.0f, 0.0f };
+		const int idx[6] = { 0, 1, 2, 0, 2, 3 };
+		for (int q = 0; q < 6; q++)
+		{
+			int id = idx[q];
+			vertex* v = &foam[n++];
+			v->position[0] = pts[id][0]; v->position[1] = pts[id][1]; v->position[2] = pts[id][2];
+			v->texcoord[0] = 0.5f; v->texcoord[1] = vuv[id];
+			v->normal[0] = 0; v->normal[1] = 1; v->normal[2] = 0;
+			v->sway[0] = 0; v->sway[1] = 0;
+		}
+	}
+}
+
 // ======================= OMBRES (maillage qui épouse le relief) =======================
 #define SH_G      4
 #define SH_VERTS  (SH_G * SH_G * 6)
@@ -536,7 +702,10 @@ static bool makeSunTexture(C3D_Tex* tex)
 #define OFF_SUN     (OFF_DOME + DOME_VERTS)
 #define OFF_STARS   (OFF_SUN + SUN_VERTS)
 #define OFF_SHADOW  (OFF_STARS + STAR_VERTS)
-#define VBO_VERTS   (OFF_SHADOW + NB_SHADOWS * SH_VERTS)
+#define OFF_SEABED  (OFF_SHADOW + NB_SHADOWS * SH_VERTS)
+#define OFF_SEA     (OFF_SEABED + SEABED_VERTS)
+#define OFF_FOAM    (OFF_SEA + SEA_VERTS)
+#define VBO_VERTS   (OFF_FOAM + FOAM_VERTS)
 
 static vertex* vbo;
 
@@ -581,7 +750,7 @@ static DVLB_s* vshader_dvlb;
 static shaderProgram_s program;
 static int uLoc_projection, uLoc_modelView;
 static int uLoc_lightVec, uLoc_lightHalfVec, uLoc_lightClr, uLoc_ambClr, uLoc_material;
-static int uLoc_swayU, uLoc_swayAmp;
+static int uLoc_swayU, uLoc_swayAmp, uLoc_uvOffset;
 static C3D_Mtx projection;
 static C3D_Mtx material =
 {
@@ -589,6 +758,15 @@ static C3D_Mtx material =
 	{ { 1.0f, 1.0f, 1.0f, 1.0f } },    // Ambient (couleur et alpha viennent de ambClr)
 	{ { 0.0f, 0.60f, 0.60f, 0.60f } }, // Diffuse
 	{ { 0.0f, 0.05f, 0.05f, 0.05f } }, // Specular (quasi nul)
+	{ { 0.0f, 0.0f, 0.0f, 0.0f } },    // Emission
+	}
+};
+static C3D_Mtx waterMaterial =
+{
+	{
+	{ { 1.0f, 1.0f, 1.0f, 1.0f } },    // Ambient (couleur et alpha viennent de ambClr)
+	{ { 0.0f, 0.55f, 0.55f, 0.55f } }, // Diffuse
+	{ { 0.0f, 1.00f, 1.00f, 1.00f } }, // Specular (reflet du soleil/lune sur les vagues)
 	{ { 0.0f, 0.0f, 0.0f, 0.0f } },    // Emission
 	}
 };
@@ -602,7 +780,7 @@ static bool  paused = false;
 static float sunElev = 0.0f;   // hauteur du soleil, -1..1
 static float sunDir[3], moonDir[3];   // directions monde (normalisées)
 static float Lw[3] = { 0, 1, 0 };     // direction VERS la lumière (monde)
-static float starYaw = 0.0f, swayT = 0.0f;
+static float starYaw = 0.0f, swayT = 0.0f, waterT = 0.0f;
 
 // ---------- Joueur et caméra ----------
 static float px = 0.0f, pz = 0.0f, py = 0.0f, pyaw = 0.0f, walkT = 0.0f;
@@ -621,6 +799,7 @@ static void sceneUpdate(float speed)
 	sample_sky(tod);
 	updateSkyTexture(&sky_tex);
 	swayT += dt * 1.6f;
+	waterT += dt * 1.9f;
 
 	float phi = 2.0f * M_PI * (tod - 0.25f);
 	float c = cosf(phi), s = sinf(phi);
@@ -709,6 +888,7 @@ static void sceneInit(void)
 	uLoc_material     = shaderInstanceGetUniformLocation(program.vertexShader, "material");
 	uLoc_swayU        = shaderInstanceGetUniformLocation(program.vertexShader, "swayU");
 	uLoc_swayAmp      = shaderInstanceGetUniformLocation(program.vertexShader, "swayAmp");
+	uLoc_uvOffset     = shaderInstanceGetUniformLocation(program.vertexShader, "uvOffset");
 
 	C3D_AttrInfo* attrInfo = C3D_GetAttrInfo();
 	AttrInfo_Init(attrInfo);
@@ -717,7 +897,7 @@ static void sceneInit(void)
 	AttrInfo_AddLoader(attrInfo, 2, GPU_FLOAT, 3); // v2=normal
 	AttrInfo_AddLoader(attrInfo, 3, GPU_FLOAT, 2); // v3=sway
 
-	Mtx_PerspTilt(&projection, C3D_AngleFromDegrees(80.0f), C3D_AspectRatioTop, 0.1f, 500.0f, false);
+	Mtx_PerspTilt(&projection, C3D_AngleFromDegrees(80.0f), C3D_AspectRatioTop, 0.1f, 200.0f, false);
 
 	initMorton();
 	for (int i = 0; i < ILE_SEGMENTS; i++) rtab[i] = rayon_calc(i);
@@ -726,6 +906,7 @@ static void sceneInit(void)
 	place_trees();
 	build_player();
 	build_sky();
+	build_sea();
 
 	vbo = (vertex*)linearAlloc(VBO_VERTS * sizeof(vertex));
 	memset(vbo, 0, VBO_VERTS * sizeof(vertex));
@@ -735,6 +916,9 @@ static void sceneInit(void)
 	memcpy(vbo + OFF_DOME,   dome,   sizeof(dome));
 	memcpy(vbo + OFF_SUN,    sun,    sizeof(sun));
 	memcpy(vbo + OFF_STARS,  stars,  sizeof(stars));
+	memcpy(vbo + OFF_SEABED, seabed, sizeof(seabed));
+	memcpy(vbo + OFF_SEA,    sea,    sizeof(sea));
+	memcpy(vbo + OFF_FOAM,   foam,   sizeof(foam));
 	GSPGPU_FlushDataCache(vbo, VBO_VERTS * sizeof(vertex));
 
 	C3D_BufInfo* bufInfo = C3D_GetBufInfo();
@@ -753,6 +937,14 @@ static void sceneInit(void)
 	if (!makeSunTexture(&sun_tex)) svcBreak(USERBREAK_PANIC);
 	C3D_TexSetFilter(&sun_tex, GPU_LINEAR, GPU_LINEAR);
 	C3D_TexSetWrap(&sun_tex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+
+	if (!makeWaterTexture(&water_tex)) svcBreak(USERBREAK_PANIC);
+	C3D_TexSetFilter(&water_tex, GPU_LINEAR, GPU_LINEAR);
+	C3D_TexSetWrap(&water_tex, GPU_REPEAT, GPU_REPEAT);
+
+	// Brouillard matériel : fond l'océan dans l'horizon du ciel
+	FogLut_Exp(&fog_lut, 0.025f, 1.6f, 0.1f, 200.0f);
+	C3D_FogLutBind(&fog_lut);
 
 	// Un seul réglage de TexEnv pour toute la scène : texture * couleur du vertex
 	C3D_TexEnv* env = C3D_GetTexEnv(0);
@@ -785,17 +977,19 @@ static void sceneRender(void)
 	// Uniformes communs
 	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_projection, &projection);
 	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_material,   &material);
-	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_swayU,   sinf(swayT), cosf(swayT), 0.0f, 0.0f);
-	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_swayAmp, 0.03f, 0.0f, 0.02f, 0.0f);
+	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_swayU,    sinf(swayT), cosf(swayT), 0.0f, 0.0f);
+	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_swayAmp,  0.03f, 0.0f, 0.02f, 0.0f);
+	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_uvOffset, 0.0f, 0.0f, 0.0f, 0.0f);
 	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_lightClr, 0.0f, 0.0f, 0.0f, 0.0f);
 
-	// --- Ciel : dôme (rotation de la caméra seule), puis étoiles / soleil / lune ---
+	// --- Ciel : sans brouillard ni profondeur ---
+	C3D_FogGasMode(GPU_NO_FOG, GPU_PLAIN_DENSITY, false);
+	C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
 	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &camRot);
 	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, 1.0f, 1.0f, 1.0f, 1.0f);
 	C3D_TexBind(0, &sky_tex);
 	C3D_DrawArrays(GPU_TRIANGLES, OFF_DOME, DOME_VERTS);
 
-	C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
 	C3D_TexBind(0, &sun_tex);
 
 	float night = clamp01(-sunElev * 4.0f);
@@ -821,6 +1015,11 @@ static void sceneRender(void)
 	C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
 	C3D_TexBind(0, &pal_tex);
 
+	// Brouillard matériel couleur horizon (format 0xBBGGRR)
+	u32 fogCol = ((u32)cur[2] << 16) | ((u32)cur[1] << 8) | (u32)cur[0];
+	C3D_FogColor(fogCol);
+	C3D_FogGasMode(GPU_FOG, GPU_PLAIN_DENSITY, false);
+
 	// --- Lumière en repère vue ---
 	float lv[3];
 	for (int i = 0; i < 3; i++)
@@ -835,7 +1034,8 @@ static void sceneRender(void)
 	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_lightClr,     cur[12], cur[13], cur[14], 1.0f);
 	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr,       amb[0], amb[1], amb[2], 1.0f);
 
-	// Terrain
+	// Fond marin opaque + Terrain
+	C3D_DrawArrays(GPU_TRIANGLES, OFF_SEABED, SEABED_VERTS);
 	C3D_DrawArrays(GPU_TRIANGLES, OFF_ILE, ILE_VERTS);
 
 	// Ombres : mélangées, sans écriture de profondeur, noires (alpha dans ambClr)
@@ -865,6 +1065,35 @@ static void sceneRender(void)
 		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &m);
 		C3D_DrawArrays(GPU_TRIANGLES, OFF_PLAYER, n_player);
 	}
+
+	// --- Mer animée (vagues GPU + défilement UV + reflet spéculaire + semi-transparence) ---
+	{
+		C3D_TexBind(0, &water_tex);
+		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &camView);
+		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_material,  &waterMaterial);
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_swayU,    sinf(waterT), cosf(waterT), 0.0f, 0.0f);
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_swayAmp,  0.0f, 0.015f, 0.0f, 0.0f);
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_uvOffset, waterT * 0.035f, waterT * 0.022f, 0.0f, 0.0f);
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr,   amb[0] * 1.1f, amb[1] * 1.15f, amb[2] * 1.2f, 0.80f);
+		C3D_DrawArrays(GPU_TRIANGLES, OFF_SEA, SEA_VERTS);
+
+		// Écume au rivage (va-et-vient sur la plage)
+		float bright = fmaxf(cur[12], fmaxf(cur[13], cur[14]));
+		C3D_Mtx fm;
+		Mtx_Copy(&fm, &camView);
+		float sc = 1.0f + 0.014f * sinf(waterT * 1.3f);
+		Mtx_Scale(&fm, sc, 1.0f, sc);
+		C3D_TexBind(0, &sun_tex);
+		C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_COLOR);
+		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &fm);
+		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_material,  &material);
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_swayAmp,  0.0f, 0.0f, 0.0f, 0.0f);
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_uvOffset, 0.0f, 0.0f, 0.0f, 0.0f);
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_lightClr, 0.0f, 0.0f, 0.0f, 0.0f);
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr,   0.95f, 0.98f, 1.0f, 0.50f * (0.25f + 0.75f * bright));
+		C3D_DrawArrays(GPU_TRIANGLES, OFF_FOAM, FOAM_VERTS);
+		C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
+	}
 }
 
 static void sceneExit(void)
@@ -872,6 +1101,7 @@ static void sceneExit(void)
 	C3D_TexDelete(&pal_tex);
 	C3D_TexDelete(&sky_tex);
 	C3D_TexDelete(&sun_tex);
+	C3D_TexDelete(&water_tex);
 	linearFree(vbo);
 	shaderProgramFree(&program);
 	DVLB_Free(vshader_dvlb);
@@ -903,6 +1133,13 @@ int main()
 		u32 kDown = hidKeysDown(), kHeld = hidKeysHeld();
 		if (kDown & KEY_START) break;
 		if (kDown & KEY_A) paused = !paused;
+		bool satDirty = false;
+		if (kHeld & (KEY_DUP | KEY_DDOWN))
+		{
+			sat += ((kHeld & KEY_DUP) ? 0.6f : -0.6f) * dt;
+			sat = sat < 0.6f ? 0.6f : (sat > 2.2f ? 2.2f : sat);
+			satDirty = true;
+		}
 		float speed = (kHeld & KEY_DRIGHT) ? 10.0f : ((kHeld & KEY_DLEFT) ? -10.0f : 1.0f);
 
 		circlePosition cp;
@@ -914,6 +1151,7 @@ int main()
 
 		C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
 			// Après FrameBegin : le GPU a fini la frame précédente, on peut réécrire textures et vertices dynamiques
+			if (satDirty) { fillPalTexture(&pal_tex); fillWaterTexture(&water_tex); }
 			sceneUpdate(speed);
 			gameUpdate(ix, iy, camTurn, (kHeld & KEY_B) != 0);
 			C3D_RenderTargetClear(target, C3D_CLEAR_ALL, clearColor, 0);
@@ -931,7 +1169,8 @@ int main()
 			printf("\x1b[6;1HHeure:  %02d:%02d%s\x1b[K", (int)(tod * 24.0f), (int)(tod * 1440.0f) % 60, paused ? " (pause)" : "");
 			printf("\x1b[8;1HPad: marcher   B: courir   L/R: camera");
 			printf("\x1b[9;1HA: pause heure   Gauche/Droite: x10");
-			printf("\x1b[10;1HSTART: quitter");
+			printf("\x1b[10;1HHaut/Bas: saturation (%.2f)\x1b[K", sat);
+			printf("\x1b[11;1HSTART: quitter");
 			frames = 0; lastPrint = now;
 		}
 	}

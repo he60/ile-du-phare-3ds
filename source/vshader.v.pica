@@ -3,7 +3,7 @@
 ; Uniforms
 .fvec projection[4], modelView[4]
 .fvec lightVec, lightHalfVec, lightClr, ambClr, material[4]
-.fvec swayU, swayAmp
+.fvec swayU, swayAmp, uvOffset
 .alias mat_amb material[0]
 .alias mat_dif material[1]
 .alias mat_spe material[2]
@@ -46,8 +46,9 @@
 	dp4 outpos.z, projection[2], r1
 	dp4 outpos.w, projection[3], r1
 
-	; outtex = intex
-	mov outtc0, intex
+	; outtex = intex + uvOffset
+	mov r4, intex
+	add outtc0, uvOffset, r4
 
 	; Transform the normal vector with the modelView matrix
 	; r1 = normalize(modelView * innrm)
@@ -68,6 +69,8 @@
 	add r0.x, zeros,         -r0
 	dp3 r0.y, -lightHalfVec, r1
 	max r0,   zeros,         r0
+	mul r0.y, r0,            r0
+	mul r0.y, r0,            r0
 	mul r0.y, r0,            r0
 
 	; Accumulate the vertex color in r1, initializing it to the emission color
