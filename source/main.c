@@ -469,7 +469,7 @@ static bool makeSkyTexture(C3D_Tex* tex)
 static vertex dome[DOME_VERTS];
 static vertex sun[SUN_VERTS];      // carré centré sur l'origine
 static vertex stars[STAR_VERTS];
-static C3D_Tex sun_tex;
+static C3D_Tex sun_tex, glow_tex;
 
 static void dome_vertex(vertex* v, int i, int k)
 {
@@ -538,24 +538,64 @@ static void build_sky(void)
 	}
 }
 
-// Texture 32x32 : disque lumineux avec halo (blanc, alpha décroissant)
+// Convertit un buffer linéaire (0xRRGGBBAA) vers une C3D_Tex tuilée en hardware (+ mipmaps optionnels)
+static void uploadLinearTex(C3D_Tex* tex, const u32* lin, int w, int h, bool mipmap)
+{
+	u32* tmp = (u32*)linearAlloc((size_t)w * h * 4);
+	memcpy(tmp, lin, (size_t)w * h * 4);
+	GSPGPU_FlushDataCache(tmp, (size_t)w * h * 4);
+	const u32 flags = GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(1) | GX_TRANSFER_RAW_COPY(0) |
+		GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGBA8) |
+		GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO);
+	C3D_SyncDisplayTransfer(tmp, GX_BUFFER_DIM(w, h), (u32*)tex->data, GX_BUFFER_DIM(w, h), flags);
+	linearFree(tmp);
+	if (mipmap) C3D_TexGenerateMipmap(tex, GPU_TEXFACE_2D);
+}
+
+// Texture 128x128 : soleil rond éblouissant + halo exponentiel + rayons (starburst), zéro bord carré
 static bool makeSunTexture(C3D_Tex* tex)
 {
-	if (!C3D_TexInit(tex, 32, 32, GPU_RGBA8))
+	if (!C3D_TexInit(tex, 128, 128, GPU_RGBA8))
 		return false;
-	u32* pixels = (u32*)tex->data;
-	for (int y = 0; y < 32; y++)
-		for (int x = 0; x < 32; x++)
+	static u32 buf[128 * 128];
+	for (int y = 0; y < 128; y++)
+		for (int x = 0; x < 128; x++)
 		{
-			float dx = (x - 15.5f) / 16.0f, dy = (y - 15.5f) / 16.0f;
-			float d = sqrtf(dx*dx + dy*dy);
-			float core = d < 0.30f ? 1.0f : 0.0f;
-			float halo = d < 1.0f ? (1.0f - d) * (1.0f - d) * 0.7f : 0.0f;
-			float a = core > halo ? core : halo;
-			u32 col = (255u << 24) | (255u << 16) | (255u << 8) | (u32)(a * 255);
-			pixels[((y / 8) * 4 + (x / 8)) * 64 + morton8[(y & 7) * 8 + (x & 7)]] = col;
+			float dx = (x - 63.5f) / 64.0f, dy = (y - 63.5f) / 64.0f;
+			float d = sqrtf(dx * dx + dy * dy);
+			float edge = smooth01((0.96f - d) / 0.24f);
+			float core = smooth01((0.20f - d) / 0.055f);
+			float halo = expf(-d * d * 10.0f) * 0.90f;
+			float ang  = atan2f(dy, dx);
+			float r1 = powf(fabsf(cosf(3.0f * ang + 0.3f)), 18.0f);
+			float r2 = powf(fabsf(cosf(6.0f * ang - 0.5f)), 24.0f) * 0.45f;
+			float rays = (r1 + r2) * expf(-d * 4.2f) * 0.65f;
+			float a = clamp01((core + halo * (1.0f - core) + rays) * edge);
+			// Cœur blanc pur qui vire au doré chaud sur les rayons/halo
+			float g = 0.72f + 0.28f * clamp01(core + halo * 0.5f);
+			float b = 0.35f + 0.65f * core;
+			buf[y * 128 + x] = (255u << 24) | ((u32)(g * 255) << 16) | ((u32)(b * 255) << 8) | (u32)(a * 255);
 		}
-	GSPGPU_FlushDataCache(tex->data, tex->size);
+	uploadLinearTex(tex, buf, 128, 128, false);
+	return true;
+}
+
+// Texture 64x64 : disque radial très doux sans bord carré (ombres, lune, étoiles, écume, grand halo)
+static bool makeGlowTexture(C3D_Tex* tex)
+{
+	if (!C3D_TexInit(tex, 64, 64, GPU_RGBA8))
+		return false;
+	static u32 buf[64 * 64];
+	for (int y = 0; y < 64; y++)
+		for (int x = 0; x < 64; x++)
+		{
+			float dx = (x - 31.5f) / 32.0f, dy = (y - 31.5f) / 32.0f;
+			float d = sqrtf(dx * dx + dy * dy);
+			float edge = smooth01((0.95f - d) / 0.28f);
+			float a = clamp01(expf(-d * d * 5.2f) * edge);
+			buf[y * 64 + x] = (255u << 24) | (255u << 16) | (255u << 8) | (u32)(a * 255);
+		}
+	uploadLinearTex(tex, buf, 64, 64, false);
 	return true;
 }
 
@@ -576,21 +616,22 @@ static C3D_FogLut fog_lut;
 
 static float water_h(float u, float v)
 {
-	return 0.35f * sinf(2.0f * u + 1.0f * v)
-	     + 0.25f * sinf(3.0f * u - 2.0f * v + 1.1f)
-	     + 0.18f * cosf(5.0f * u + 4.0f * v - 0.6f)
-	     + 0.12f * sinf(7.0f * u - 6.0f * v + 2.3f)
-	     + 0.08f * cosf(11.0f * u + 9.0f * v);
+	// Vagues organiques multi-directions (amplitudes douces en 1/f)
+	return 0.42f * sinf(1.0f * u + 2.0f * v)
+	     + 0.30f * sinf(2.0f * u - 1.0f * v + 1.3f)
+	     + 0.20f * cosf(3.0f * u + 2.0f * v - 0.7f)
+	     + 0.12f * sinf(4.0f * u - 3.0f * v + 2.1f)
+	     + 0.07f * cosf(6.0f * u + 5.0f * v + 0.4f);
 }
 
-// Normal map 128x128 sans couture pour l'éclairage par pixel (GPU_BUMP_AS_BUMP)
+// Normal map 128x128 sans couture avec mipmaps matériels (zéro quadrillage / zéro aliasing)
 static bool makeWaterNormalTexture(C3D_Tex* tex)
 {
-	if (!C3D_TexInit(tex, 128, 128, GPU_RGBA8))
+	if (!C3D_TexInitMipmap(tex, 128, 128, GPU_RGBA8))
 		return false;
-	u32* px = (u32*)tex->data;
+	static u32 buf[128 * 128];
 	const float step = 2.0f * M_PI / 128.0f;
-	const float strength = 0.24f;
+	const float strength = 0.14f;
 	for (int y = 0; y < 128; y++)
 	{
 		float v = y * step;
@@ -604,24 +645,23 @@ static bool makeWaterNormalTexture(C3D_Tex* tex)
 			u32 r = (u32)((n[0] * 0.5f + 0.5f) * 255.0f);
 			u32 g = (u32)((n[1] * 0.5f + 0.5f) * 255.0f);
 			u32 b = (u32)((n[2] * 0.5f + 0.5f) * 255.0f);
-			px[((y / 8) * 16 + (x / 8)) * 64 + morton8[(y & 7) * 8 + (x & 7)]] =
-				(r << 24) | (g << 16) | (b << 8) | 0xFF;
+			buf[y * 128 + x] = (r << 24) | (g << 16) | (b << 8) | 0xFF;
 		}
 	}
-	GSPGPU_FlushDataCache(tex->data, tex->size);
+	uploadLinearTex(tex, buf, 128, 128, true);
 	return true;
 }
 
 static float water_fresnel(float x, float param)
 {
 	(void)param;
-	// x = dot(N, V) : 0 a l'horizon (reflet miroir), 1 a la verticale (eau turquoise)
-	return clamp01(0.14f + 0.62f * powf(clamp01(x), 0.85f));
+	// x = dot(N, V) : 0 a l'horizon (70% reflet + 30% bleu mer), 1 a la verticale (82% bleu-vert profond)
+	return clamp01(0.30f + 0.52f * powf(clamp01(x), 0.75f));
 }
 
 static void fillWaterTexture(C3D_Tex* tex)
 {
-	u32* px = (u32*)tex->data;
+	static u32 buf[64 * 64];
 	for (int y = 0; y < 64; y++)
 	{
 		float v = y * (2.0f * M_PI / 64.0f);
@@ -629,26 +669,25 @@ static void fillWaterTexture(C3D_Tex* tex)
 		{
 			float u = x * (2.0f * M_PI / 64.0f);
 			float w = 0.5f
-				+ 0.22f * sinf(2.0f * u + v) * cosf(u - 2.0f * v)
-				+ 0.16f * sinf(3.0f * u - 2.0f * v + 1.2f)
-				+ 0.12f * cosf(4.0f * u + 3.0f * v);
-			float crest = smooth01((w - 0.64f) / 0.30f);
+				+ 0.20f * sinf(2.0f * u + v) * cosf(u - 2.0f * v)
+				+ 0.14f * sinf(3.0f * u - 2.0f * v + 1.2f)
+				+ 0.08f * cosf(4.0f * u + 3.0f * v);
+			// Teinte bleu-vert océan riche et profonde (les éclats brillants viennent de la normal map)
 			float c[3] = {
-				0.10f + 0.16f * w + 0.36f * crest,
-				0.50f + 0.18f * w + 0.28f * crest,
-				0.74f + 0.14f * w + 0.18f * crest
+				0.04f + 0.08f * w,
+				0.30f + 0.16f * w,
+				0.48f + 0.18f * w
 			};
 			sat3(c, sat);
-			u32 col = ((u32)(c[0] * 255) << 24) | ((u32)(c[1] * 255) << 16) | ((u32)(c[2] * 255) << 8) | 0xFF;
-			px[((y / 8) * 8 + (x / 8)) * 64 + morton8[(y & 7) * 8 + (x & 7)]] = col;
+			buf[y * 64 + x] = ((u32)(c[0] * 255) << 24) | ((u32)(c[1] * 255) << 16) | ((u32)(c[2] * 255) << 8) | 0xFF;
 		}
 	}
-	GSPGPU_FlushDataCache(tex->data, tex->size);
+	uploadLinearTex(tex, buf, 64, 64, true);
 }
 
 static bool makeWaterTexture(C3D_Tex* tex)
 {
-	if (!C3D_TexInit(tex, 64, 64, GPU_RGBA8))
+	if (!C3D_TexInitMipmap(tex, 64, 64, GPU_RGBA8))
 		return false;
 	fillWaterTexture(tex);
 	return true;
@@ -1011,12 +1050,18 @@ static void sceneInit(void)
 	C3D_TexSetFilter(&sun_tex, GPU_LINEAR, GPU_LINEAR);
 	C3D_TexSetWrap(&sun_tex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
 
+	if (!makeGlowTexture(&glow_tex)) svcBreak(USERBREAK_PANIC);
+	C3D_TexSetFilter(&glow_tex, GPU_LINEAR, GPU_LINEAR);
+	C3D_TexSetWrap(&glow_tex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+
 	if (!makeWaterTexture(&water_tex)) svcBreak(USERBREAK_PANIC);
 	C3D_TexSetFilter(&water_tex, GPU_LINEAR, GPU_LINEAR);
+	C3D_TexSetFilterMipmap(&water_tex, GPU_LINEAR);
 	C3D_TexSetWrap(&water_tex, GPU_REPEAT, GPU_REPEAT);
 
 	if (!makeWaterNormalTexture(&water_norm_tex)) svcBreak(USERBREAK_PANIC);
 	C3D_TexSetFilter(&water_norm_tex, GPU_LINEAR, GPU_LINEAR);
+	C3D_TexSetFilterMipmap(&water_norm_tex, GPU_LINEAR);
 	C3D_TexSetWrap(&water_norm_tex, GPU_REPEAT, GPU_REPEAT);
 
 	// Environnement d'éclairage matériel par pixel pour l'eau (Normal Map + Phong + Fresnel)
@@ -1024,7 +1069,7 @@ static void sceneInit(void)
 	C3D_LightEnvMaterial(&waterLightEnv, &waterPicaMat);
 	C3D_LightEnvBumpMode(&waterLightEnv, GPU_BUMP_AS_BUMP);
 	C3D_LightEnvBumpSel(&waterLightEnv, 1);
-	LightLut_Phong(&lut_waterSpec, 90.0f);
+	LightLut_Phong(&lut_waterSpec, 140.0f);
 	C3D_LightEnvLut(&waterLightEnv, GPU_LUT_D0, GPU_LUTINPUT_NH, false, &lut_waterSpec);
 	LightLut_FromFunc(&lut_waterFresnel, water_fresnel, 0.0f, false);
 	C3D_LightEnvLut(&waterLightEnv, GPU_LUT_FR, GPU_LUTINPUT_NV, false, &lut_waterFresnel);
@@ -1084,7 +1129,7 @@ static void drawSky(const C3D_Mtx* rot)
 	C3D_TexBind(0, &sky_tex);
 	C3D_DrawArrays(GPU_TRIANGLES, OFF_DOME, DOME_VERTS);
 
-	C3D_TexBind(0, &sun_tex);
+	C3D_TexBind(0, &glow_tex);
 	float night = clamp01(-sunElev * 4.0f);
 	if (night > 0.0f)
 	{
@@ -1099,16 +1144,22 @@ static void drawSky(const C3D_Mtx* rot)
 	if (sunFade > 0.0f)
 	{
 		float e = clamp01(sunElev * 3.0f);
-		float s = 1.0f + 0.5f * (1.0f - e);
-		// Disque solaire + grand halo bloom additif ("RTX glow")
-		drawGlow(rot, sunDir, s, 1.0f, 0.60f + 0.40f * e, 0.30f + 0.65f * e, sunFade);
+		float s = 1.0f + 0.45f * (1.0f - e);
+		// 1) Grand halo atmosphérique doux (additif, sans bord carré)
 		C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE, GPU_SRC_ALPHA, GPU_ONE);
-		drawGlow(rot, sunDir, s * 3.4f, 1.0f, 0.55f + 0.35f * e, 0.20f + 0.45f * e, 0.42f * sunFade);
+		C3D_TexBind(0, &glow_tex);
+		drawGlow(rot, sunDir, s * 4.2f, 1.0f, 0.55f + 0.35f * e, 0.18f + 0.45f * e, 0.55f * sunFade);
+		// 2) Cœur solaire éblouissant + rayons (starburst 128x128)
+		C3D_TexBind(0, &sun_tex);
+		drawGlow(rot, sunDir, s * 1.9f, 1.0f, 0.88f + 0.12f * e, 0.65f + 0.35f * e, sunFade);
 		C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
 	}
 	float moonFade = clamp01((-sunElev + 0.15f) * 8.0f);
 	if (moonFade > 0.0f)
-		drawGlow(rot, moonDir, 0.7f, 0.75f, 0.82f, 1.0f, moonFade);
+	{
+		C3D_TexBind(0, &glow_tex);
+		drawGlow(rot, moonDir, 0.85f, 0.78f, 0.86f, 1.0f, moonFade);
+	}
 }
 
 static void sceneRender(void)
@@ -1153,7 +1204,7 @@ static void sceneRender(void)
 	// Ombres conformes au relief
 	{
 		float bright = fmaxf(cur[12], fmaxf(cur[13], cur[14]));
-		C3D_TexBind(0, &sun_tex);
+		C3D_TexBind(0, &glow_tex);
 		C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_COLOR);
 		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_lightClr, 0.0f, 0.0f, 0.0f, 0.0f);
 		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr,   0.0f, 0.0f, 0.0f, 0.55f * clamp01(bright * 1.2f));
@@ -1241,9 +1292,9 @@ static void sceneRender(void)
 		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_wMv,   &camView);
 		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_wSwayU,    sinf(waterT), cosf(waterT), 0.0f, 0.0f);
 		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_wSwayAmp,  0.0f, 0.012f, 0.0f, 0.0f);
-		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_wUvOff0,   waterT * 0.030f,  waterT * 0.020f, 0.0f, 0.0f);
-		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_wUvOff1,  -waterT * 0.042f,  waterT * 0.033f, 0.0f, 0.0f);
-		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_wUvScale,  1.65f, 1.65f, 0.0f, 0.0f);
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_wUvOff0,   waterT * 0.024f,  waterT * 0.016f, 0.0f, 0.0f);
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_wUvOff1,  -waterT * 0.028f,  waterT * 0.022f, 0.0f, 0.0f);
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_wUvScale,  0.80f, 0.80f, 0.0f, 0.0f);
 		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_wQuat,     wq.x, wq.y, wq.z, wq.w);
 
 		C3D_FVec ldir = FVec4_New(lv[0], lv[1], lv[2], 0.0f);
@@ -1292,7 +1343,7 @@ static void sceneRender(void)
 		Mtx_Copy(&fm, &camView);
 		float sc = 1.0f + 0.014f * sinf(waterT * 1.3f);
 		Mtx_Scale(&fm, sc, 1.0f, sc);
-		C3D_TexBind(0, &sun_tex);
+		C3D_TexBind(0, &glow_tex);
 		C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_COLOR);
 		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_projection, &projection);
 		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView,  &fm);
@@ -1311,6 +1362,7 @@ static void sceneExit(void)
 	C3D_TexDelete(&pal_tex);
 	C3D_TexDelete(&sky_tex);
 	C3D_TexDelete(&sun_tex);
+	C3D_TexDelete(&glow_tex);
 	C3D_TexDelete(&water_tex);
 	C3D_TexDelete(&water_norm_tex);
 	linearFree(vbo);
