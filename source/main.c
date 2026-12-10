@@ -1684,10 +1684,10 @@ static void drawCrystals(const C3D_Mtx* view, const float* amb)
 static void sceneRender(float iod)
 {
 	if (iod != 0.0f)
-		// Plan de convergence proche de la caméra -> effet "fenêtre en profondeur" (rien ne sort de l'écran)
-		Mtx_PerspStereoTilt(&projection, C3D_AngleFromDegrees(80.0f), C3D_AspectRatioTop, 0.1f, 200.0f, iod, firstPerson ? 0.45f : 0.65f, false);
+		// Norme confort 3DS : ~9-10 px de parallaxe max à l'horizon, tout derrière la vitre
+		Mtx_PerspStereoTilt(&projection, C3D_AngleFromDegrees(68.0f), C3D_AspectRatioTop, 0.1f, 200.0f, iod, firstPerson ? 0.50f : 0.80f, false);
 	else
-		Mtx_PerspTilt(&projection, C3D_AngleFromDegrees(80.0f), C3D_AspectRatioTop, 0.1f, 200.0f, false);
+		Mtx_PerspTilt(&projection, C3D_AngleFromDegrees(68.0f), C3D_AspectRatioTop, 0.1f, 200.0f, false);
 
 	C3D_BindProgram(&program);
 	setSimpleTexEnv();
@@ -2100,7 +2100,7 @@ int main()
 		float camTurnY = (((kHeld & KEY_B) ? 1.5f : 0.0f) - ((kHeld & KEY_X) ? 1.5f : 0.0f)) - csy * 1.8f;
 
 		float slider = wideMode ? 0.0f : osGet3DSliderState();
-		float iod = slider * (firstPerson ? 0.040f : 0.055f);
+		float iod = slider * (firstPerson ? 0.013f : 0.020f);
 
 		// Choix dynamique du thème musical façon Wind Waker (île principale / îlot / bateau / nuit)
 		int curIslet = 0;
