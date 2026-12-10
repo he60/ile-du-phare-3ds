@@ -48,7 +48,8 @@ static float frand(void)
 
 static void set_uv_tile(vertex* v, int col, float lu, float lv)
 {
-	int cx = col & 3, cy = col >> 2;
+	// Sur PICA200, v=0 est en bas de la texture (ty=3) et v=1 en haut (ty=0)
+	int cx = col & 3, cy = 3 - (col >> 2);
 	v->texcoord[0] = (cx + 0.04f + 0.92f * lu) * 0.25f;
 	v->texcoord[1] = (cy + 0.04f + 0.92f * lv) * 0.25f;
 }
