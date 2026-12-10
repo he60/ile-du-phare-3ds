@@ -7,7 +7,9 @@ typedef struct
 	float boatX, boatZ;
 	bool  inBoat, nearBoat, canLand, nearNpc, nearLh;
 	bool  isNight, paused, dayOnly, wideMode, firstPerson, is3D;
-	bool  inTitle, lhLit, hasDialog;
+	bool  inTitle, lhLit, hasDialog, inGfxMenu;
+	bool  gfxFragLight, gfxPointLights, gfxAO, gfxRimLight;
+	bool  gfxWaterRefl, gfxWaterRtx, gfxShadows, gfxBloom;
 	const char* dlgLine1;
 	const char* dlgLine2;
 	const char* dlgLine3;

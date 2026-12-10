@@ -1,4 +1,4 @@
-#include <3ds.h>
+﻿#include <3ds.h>
 #include <citro3d.h>
 #include <string.h>
 #include <stdio.h>
@@ -324,6 +324,23 @@ static int add_cone(vertex* o, int n, const TreeInst* T, float r, float y0, floa
 	return n;
 }
 
+static bool in_village_zone(float x, float z, float pad)
+{
+	// Cabane (-0.88, 1.65), Feu de camp (-0.52, 1.48), PNJ Gardien (-0.35, 1.62), Entrée ponton (0.0, 2.20)
+	static const float zones[4][3] = {
+		{ -0.88f, 1.65f, 0.46f },
+		{ -0.52f, 1.48f, 0.36f },
+		{ -0.35f, 1.62f, 0.28f },
+		{  0.00f, 2.20f, 0.36f },
+	};
+	for (int i = 0; i < 4; i++)
+	{
+		float dx = x - zones[i][0], dz = z - zones[i][1], R = zones[i][2] + pad;
+		if (dx * dx + dz * dz < R * R) return true;
+	}
+	return false;
+}
+
 static void place_trees(void)
 {
 	n_trees = 0;
@@ -333,6 +350,7 @@ static void place_trees(void)
 		float x = cosf(a) * r, z = sinf(a) * r, y = ground(x, z);
 		if (y < 0.13f) continue;
 		if (x * x + z * z < 0.6f * 0.6f) continue;   // le point de départ reste dégagé
+		if (in_village_zone(x, z, 0.24f)) continue;  // dégage cabane, feu de camp, PNJ et ponton
 		float slope = fabsf(ground(x + 0.1f, z) - y) + fabsf(ground(x, z + 0.1f) - y);
 		if (slope > 0.07f) continue;
 		bool ok = true;
@@ -406,7 +424,8 @@ static void build_player(void)
 // ======================= ATLAS DE TEXTURES 256x256 EN VRAM =======================
 static C3D_Tex pal_tex;
 static u8 morton8[64];
-static u32* tex_staging = NULL;
+static u32* pal_staging   = NULL;
+static u32* water_staging = NULL;
 
 static void initMorton(void)
 {
@@ -420,19 +439,29 @@ static void initMorton(void)
 		}
 }
 
-// Tuile un buffer linéaire (0xRRGGBBAA) au format PICA200 et l'uploade en VRAM via linear RAM
+// Tuile un buffer linéaire (0xRRGGBBAA) au format PICA200 et l'uploade en VRAM via linear RAM dédiée
 static void uploadLinearTex(C3D_Tex* tex, const u32* lin, int w, int h)
 {
-	if (!tex_staging) tex_staging = (u32*)linearAlloc(256 * 256 * 4);
+	u32* dst;
+	if (w == 256 && h == 256)
+	{
+		if (!pal_staging) pal_staging = (u32*)linearAlloc(256 * 256 * 4);
+		dst = pal_staging;
+	}
+	else
+	{
+		if (!water_staging) water_staging = (u32*)linearAlloc(128 * 128 * 4);
+		dst = water_staging;
+	}
 	int tw = w >> 3;
 	for (int y = 0; y < h; y++)
 	{
 		int ty = (y >> 3) * tw, ly = (y & 7) << 3;
 		for (int x = 0; x < w; x++)
-			tex_staging[(ty + (x >> 3)) * 64 + morton8[ly + (x & 7)]] = lin[y * w + x];
+			dst[(ty + (x >> 3)) * 64 + morton8[ly + (x & 7)]] = lin[y * w + x];
 	}
-	GSPGPU_FlushDataCache(tex_staging, (size_t)w * h * 4);
-	C3D_TexUpload(tex, tex_staging);
+	GSPGPU_FlushDataCache(dst, (size_t)w * h * 4);
+	C3D_TexUpload(tex, dst);
 }
 
 // Bruit déterministe rapide pour générer des textures riches (herbe, sable, roche, bois, feuillage)
@@ -1205,7 +1234,7 @@ static void build_props(void)
 	{
 		float a = frand() * 2.0f * M_PI, r = sqrtf(frand()) * ISLE_R * 0.88f;
 		float x = cosf(a) * r, z = sinf(a) * r, y = ground(x, z);
-		if (y < WATER_Y + 0.02f || x * x + z * z < 0.45f * 0.45f) continue;
+		if (y < WATER_Y + 0.02f || x * x + z * z < 0.45f * 0.45f || in_village_zone(x, z, 0.04f)) continue;
 		float s = 0.055f + 0.075f * frand();
 		add_octa(props, &n_props, PROP_MAX, x, y + s * 0.25f, z,
 		         s * (0.9f + 0.4f * frand()), s * (0.55f + 0.35f * frand()), s * (0.8f + 0.4f * frand()),
@@ -1216,7 +1245,7 @@ static void build_props(void)
 	{
 		float a = frand() * 2.0f * M_PI, r = sqrtf(frand()) * ISLE_R * 0.82f;
 		float x = cosf(a) * r, z = sinf(a) * r, y = ground(x, z);
-		if (y < 0.11f || x * x + z * z < 0.50f * 0.50f) continue;
+		if (y < 0.11f || x * x + z * z < 0.50f * 0.50f || in_village_zone(x, z, 0.04f)) continue;
 		float s = 0.06f + 0.05f * frand();
 		int col = (i & 1) ? C_FOL_L : C_FOL_D;
 		add_octa(props, &n_props, PROP_MAX, x, y + s * 0.45f, z, s, s * 0.75f, s, frand() * 6.28f, col);
@@ -1228,7 +1257,7 @@ static void build_props(void)
 		if (n_props + 18 > PROP_MAX) break;
 		float a = frand() * 2.0f * M_PI, r = sqrtf(frand()) * ISLE_R * 0.82f;
 		float x = cosf(a) * r, z = sinf(a) * r, y = ground(x, z);
-		if (y < 0.11f) continue;
+		if (y < 0.11f || in_village_zone(x, z, 0.0f)) continue;
 		float ph = frand() * 6.28f, swx = 0.9f * cosf(ph), swy = 0.9f * sinf(ph);
 		int fcol = (i % 5 == 0) ? C_YELLOW : ((i % 5 == 1) ? C_PINK : ((i % 5 == 2) ? C_WHITE : C_GRASS2));
 		// 3 brins croisés (6 triangles = 18 sommets, mais 3 triangles simples = 9 sommets suffit !)
@@ -1613,9 +1642,28 @@ static DVLB_s* fshader_dvlb;
 static shaderProgram_s fProgram;
 static int uLoc_fProj, uLoc_fMv, uLoc_fSwayU, uLoc_fSwayAmp;
 static C3D_LightEnv   worldLightEnv;
-static C3D_Light      sunLight, campLight, crysLight;
-static C3D_LightLut   lut_worldSpec;
+static C3D_Light      sunLight, campLight, atkLight, crysLights[5];
+static C3D_LightLut   lut_worldSpec, lut_worldRim;
 static C3D_LightLutDA lut_pointAttn;
+
+// Réglages graphiques temps réel (menu tactile GFX)
+static bool inGfxMenu      = false;
+static bool gfxFragLight   = true;
+static bool gfxPointLights = true;
+static bool gfxAO          = true;
+static bool gfxRimLight    = true;
+static bool gfxWaterRefl   = true;
+static bool gfxWaterRtx    = true;
+static bool gfxShadows     = true;
+static bool gfxBloom       = true;
+
+static float world_rim_fresnel(float x, float arg)
+{
+	(void)arg;
+	float f = 1.0f - clamp01(x);
+	float f2 = f * f;
+	return f2 * f2 * f2 * 0.45f; // exposant 6 : liseré fin uniquement sur les vrais bords rasants
+}
 static const C3D_Material worldPicaMat =
 {
 	{ 1.0f, 1.0f, 1.0f },     // ambient
@@ -2341,17 +2389,25 @@ static void sceneInit(void)
 	C3D_LightEnvFresnel(&waterLightEnv, GPU_PRI_ALPHA_FRESNEL);
 	C3D_LightInit(&waterLight, &waterLightEnv);
 
-	// Environnement d'éclairage par pixel du monde : Soleil/Lune + Feu de camp + Cristal/Onde Solaire
+	// Environnement d'éclairage par pixel du monde : Soleil/Lune + Feu de camp + Cristal/Onde Solaire + Rim Fresnel
 	C3D_LightEnvInit(&worldLightEnv);
 	C3D_LightEnvMaterial(&worldLightEnv, &worldPicaMat);
 	LightLut_Phong(&lut_worldSpec, 24.0f);
 	C3D_LightEnvLut(&worldLightEnv, GPU_LUT_D0, GPU_LUTINPUT_NH, false, &lut_worldSpec);
+	LightLut_FromFunc(&lut_worldRim, world_rim_fresnel, 0.0f, false);
+	C3D_LightEnvLut(&worldLightEnv, GPU_LUT_FR, GPU_LUTINPUT_NV, false, &lut_worldRim);
+	C3D_LightEnvFresnel(&worldLightEnv, GPU_SEC_ALPHA_FRESNEL);
 	LightLutDA_Quadratic(&lut_pointAttn, 0.1f, 3.8f, 0.35f, 0.45f);
 	C3D_LightInit(&sunLight,  &worldLightEnv);
 	C3D_LightInit(&campLight, &worldLightEnv);
 	C3D_LightDistAttn(&campLight, &lut_pointAttn);
-	C3D_LightInit(&crysLight, &worldLightEnv);
-	C3D_LightDistAttn(&crysLight, &lut_pointAttn);
+	C3D_LightInit(&atkLight,  &worldLightEnv);
+	C3D_LightDistAttn(&atkLight,  &lut_pointAttn);
+	for (int k = 0; k < 5; k++)
+	{
+		C3D_LightInit(&crysLights[k], &worldLightEnv);
+		C3D_LightDistAttn(&crysLights[k], &lut_pointAttn);
+	}
 
 	// Brouillard matériel : fond l'océan dans l'horizon du ciel
 	FogLut_Exp(&fog_lut, 0.025f, 1.6f, 0.1f, 200.0f);
@@ -2376,10 +2432,11 @@ static void setSimpleTexEnv(void)
 	C3D_TexEnvFunc(env, C3D_Both, GPU_MODULATE);
 	C3D_TexEnvInit(C3D_GetTexEnv(1));
 	C3D_TexEnvInit(C3D_GetTexEnv(2));
+	C3D_TexEnvInit(C3D_GetTexEnv(3));
 	C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
 }
 
-static void setWorldLightTexEnv(void)
+static void setWorldLightTexEnv(u32 rimCol)
 {
 	// Stage 0 : texture * lumière par pixel (diffus + ambiant)
 	C3D_TexEnv* e0 = C3D_GetTexEnv(0);
@@ -2389,13 +2446,16 @@ static void setWorldLightTexEnv(void)
 	C3D_TexEnvSrc(e0, C3D_Alpha, GPU_TEXTURE0, 0, 0);
 	C3D_TexEnvFunc(e0, C3D_Alpha, GPU_REPLACE);
 
-	// Stage 1 : applique l'Ambient Occlusion précalculée (outclr)
+	// Stage 1 : applique l'Ambient Occlusion précalculée (outclr) si activée
 	C3D_TexEnv* e1 = C3D_GetTexEnv(1);
 	C3D_TexEnvInit(e1);
-	C3D_TexEnvSrc(e1, C3D_RGB, GPU_PREVIOUS, GPU_PRIMARY_COLOR, 0);
-	C3D_TexEnvFunc(e1, C3D_RGB, GPU_MODULATE);
-	C3D_TexEnvSrc(e1, C3D_Alpha, GPU_PREVIOUS, 0, 0);
-	C3D_TexEnvFunc(e1, C3D_Alpha, GPU_REPLACE);
+	if (gfxAO)
+	{
+		C3D_TexEnvSrc(e1, C3D_RGB, GPU_PREVIOUS, GPU_PRIMARY_COLOR, 0);
+		C3D_TexEnvFunc(e1, C3D_RGB, GPU_MODULATE);
+		C3D_TexEnvSrc(e1, C3D_Alpha, GPU_PREVIOUS, 0, 0);
+		C3D_TexEnvFunc(e1, C3D_Alpha, GPU_REPLACE);
+	}
 
 	// Stage 2 : ajoute le spéculaire par pixel (éclat doré / lune)
 	C3D_TexEnv* e2 = C3D_GetTexEnv(2);
@@ -2404,6 +2464,19 @@ static void setWorldLightTexEnv(void)
 	C3D_TexEnvFunc(e2, C3D_RGB, GPU_ADD);
 	C3D_TexEnvSrc(e2, C3D_Alpha, GPU_PREVIOUS, 0, 0);
 	C3D_TexEnvFunc(e2, C3D_Alpha, GPU_REPLACE);
+
+	// Stage 3 : Rim Lighting Fresnel matériel sur les silhouettes (doré au coucher, bleuté la nuit)
+	C3D_TexEnv* e3 = C3D_GetTexEnv(3);
+	C3D_TexEnvInit(e3);
+	if (gfxRimLight)
+	{
+		C3D_TexEnvColor(e3, rimCol);
+		C3D_TexEnvSrc(e3, C3D_RGB, GPU_CONSTANT, GPU_FRAGMENT_SECONDARY_COLOR, GPU_PREVIOUS);
+		C3D_TexEnvOpRgb(e3, GPU_TEVOP_RGB_SRC_COLOR, GPU_TEVOP_RGB_SRC_ALPHA, GPU_TEVOP_RGB_SRC_COLOR);
+		C3D_TexEnvFunc(e3, C3D_RGB, GPU_MULTIPLY_ADD);
+		C3D_TexEnvSrc(e3, C3D_Alpha, GPU_PREVIOUS, 0, 0);
+		C3D_TexEnvFunc(e3, C3D_Alpha, GPU_REPLACE);
+	}
 }
 
 // Dessine un disque (soleil / lune / bloom) dans la direction dir (monde) selon la rotation rot
@@ -2452,6 +2525,8 @@ static void drawSky(const C3D_Mtx* rot)
 		// 1) Grand halo atmosphérique doux (additif, sans bord carré)
 		C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE, GPU_SRC_ALPHA, GPU_ONE);
 		C3D_TexBind(0, &glow_tex);
+		if (gfxBloom)
+			drawGlow(rot, sunDir, s * 8.2f, 1.0f, 0.58f + 0.30f * e, 0.16f + 0.38f * e, 0.34f * sunFade);
 		drawGlow(rot, sunDir, s * 4.2f, 1.0f, 0.55f + 0.35f * e, 0.18f + 0.45f * e, 0.55f * sunFade);
 		// 2) Cœur solaire éblouissant + rayons (starburst 128x128)
 		C3D_TexBind(0, &sun_tex);
@@ -2531,12 +2606,26 @@ static void sceneRender(float iod)
 	normalize3(H);
 	float amb[3] = { fmaxf(cur[9], 0.14f), fmaxf(cur[10], 0.14f), fmaxf(cur[11], 0.18f) };
 
-	// Activation du Fragment Lighting + Lumières ponctuelles sur terrain, arbres, village, joueur et barque
-	C3D_BindProgram(&fProgram);
-	setWorldLightTexEnv();
-	C3D_LightEnvBind(&worldLightEnv);
-	C3D_LightEnvAmbient(&worldLightEnv, amb[0], amb[1], amb[2]);
+	// Activation du Fragment Lighting + Lumières ponctuelles + Rim Fresnel sur terrain, arbres, village, joueur et barque
+	int worldMvLoc = uLoc_modelView;
+	if (gfxFragLight)
 	{
+		// Couleur du Rim Lighting : fin liseré doré au coucher/lever, ciel doux à midi, discret bleu lunaire la nuit
+		float sunset = clamp01(1.0f - fabsf(sunElev - 0.15f) * 3.2f);
+		float isDay  = clamp01((sunElev + 0.05f) * 5.0f);
+		float rR = isDay * (0.20f * cur[12] + 0.28f * sunset) + (1.0f - isDay) * 0.05f;
+		float rG = isDay * (0.18f * cur[13] + 0.12f * sunset) + (1.0f - isDay) * 0.08f;
+		float rB = isDay * (0.22f * cur[14] - 0.05f * sunset) + (1.0f - isDay) * 0.16f;
+		u8 rr = (u8)(clamp01(rR) * 255.0f);
+		u8 rg = (u8)(clamp01(rG) * 255.0f);
+		u8 rb = (u8)(clamp01(rB) * 255.0f);
+		u32 rimCol = 0xFF000000u | ((u32)rb << 16) | ((u32)rg << 8) | (u32)rr;
+
+		C3D_BindProgram(&fProgram);
+		setWorldLightTexEnv(rimCol);
+		C3D_LightEnvBind(&worldLightEnv);
+		C3D_LightEnvAmbient(&worldLightEnv, amb[0], amb[1], amb[2]);
+
 		// Lumière 0 : Soleil / Lune directionnelle (w = 0)
 		C3D_FVec sunV = FVec4_New(lv[0], lv[1], lv[2], 0.0f);
 		C3D_LightPosition(&sunLight, &sunV);
@@ -2544,7 +2633,7 @@ static void sceneRender(float iod)
 
 		// Lumière 1 : Feu de camp devant la cabane (ponctuelle w = 1, vacillante la nuit)
 		float ffVis = clamp01((0.10f - sunElev) * 6.0f);
-		if (ffVis > 0.01f)
+		if (gfxPointLights && ffVis > 0.01f)
 		{
 			float cy = ground(campX, campZ) + 0.18f;
 			C3D_FVec cpV = FVec4_New(
@@ -2561,71 +2650,114 @@ static void sceneRender(float iod)
 			C3D_LightEnable(&campLight, false);
 		}
 
-		// Lumière 2 : Flash d'Onde Solaire OU cristal visible le plus proche OU lanterne du Phare
-		bool cOn = false;
-		float lx = 0, ly = 0, lz = 0, lr = 0, lg = 0, lb = 0;
-		if (atkT > 0.0f)
+		// Lumière 2 : Flash d'Onde Solaire OU lanterne du Grand Phare rallumé
+		bool aOn = false;
+		float alx = 0, aly = 0, alz = 0, alr = 0, alg = 0, alb = 0;
+		if (gfxPointLights)
 		{
-			float p = atkT / 0.28f;
-			lx = px; ly = py + 0.22f; lz = pz;
-			if (solarBoost) { lr = 0.4f * p * 1.5f; lg = 1.0f * p * 1.5f; lb = 1.0f * p * 1.5f; }
-			else            { lr = 1.0f * p * 1.5f; lg = 0.8f * p * 1.5f; lb = 0.2f * p * 1.5f; }
-			cOn = true;
+			if (atkT > 0.0f)
+			{
+				float p = atkT / 0.28f;
+				alx = px; aly = py + 0.22f; alz = pz;
+				if (solarBoost) { alr = 0.4f * p * 1.5f; alg = 1.0f * p * 1.5f; alb = 1.0f * p * 1.5f; }
+				else            { alr = 1.0f * p * 1.5f; alg = 0.8f * p * 1.5f; alb = 0.2f * p * 1.5f; }
+				aOn = true;
+			}
+			else if (lhLit)
+			{
+				float dx = lhX - px, dz = lhZ - pz, d2 = dx * dx + dz * dz;
+				if (d2 < 8.0f * 8.0f)
+				{
+					float fade = clamp01((8.0f - sqrtf(d2)) / 2.0f);
+					alx = lhX; aly = lhY + 2.30f; alz = lhZ;
+					alr = 1.40f * fade; alg = 1.18f * fade; alb = 0.55f * fade;
+					aOn = true;
+				}
+			}
+		}
+		if (aOn)
+		{
+			C3D_FVec av = FVec4_New(
+				camView.r[0].x * alx + camView.r[0].y * aly + camView.r[0].z * alz + camView.r[0].w,
+				camView.r[1].x * alx + camView.r[1].y * aly + camView.r[1].z * alz + camView.r[1].w,
+				camView.r[2].x * alx + camView.r[2].y * aly + camView.r[2].z * alz + camView.r[2].w, 1.0f);
+			C3D_LightEnable(&atkLight, true);
+			C3D_LightPosition(&atkLight, &av);
+			C3D_LightColor(&atkLight, alr, alg, alb);
 		}
 		else
 		{
+			C3D_LightEnable(&atkLight, false);
+		}
+
+		// Lumières 3..7 : jusqu'à 5 cristaux visibles simultanément (avec fondu doux selon la distance !)
+		int bestIdx[5] = { -1, -1, -1, -1, -1 };
+		float bestD2[5] = { 36.0f, 36.0f, 36.0f, 36.0f, 36.0f };
+		if (gfxPointLights)
+		{
 			bool isNight = sunElev < 0.08f;
-			float bestD2 = 4.5f * 4.5f;
 			for (int i = 0; i < NB_CRYSTALS; i++)
 			{
 				if (crystals[i].got || (crystals[i].nightOnly && !isNight)) continue;
 				float dx = crystals[i].x - px, dz = crystals[i].z - pz, d2 = dx * dx + dz * dz;
-				if (d2 < bestD2)
+				if (d2 >= bestD2[4]) continue;
+				int pos = 4;
+				while (pos > 0 && d2 < bestD2[pos - 1])
 				{
-					bestD2 = d2; cOn = true;
-					lx = crystals[i].x; ly = crystals[i].y + 0.08f; lz = crystals[i].z;
-					if (crystals[i].nightOnly) { lr = 0.90f; lg = 0.42f; lb = 1.25f; }
-					else                       { lr = 0.25f; lg = 1.05f; lb = 1.25f; }
+					bestD2[pos]  = bestD2[pos - 1];
+					bestIdx[pos] = bestIdx[pos - 1];
+					pos--;
 				}
+				bestD2[pos]  = d2;
+				bestIdx[pos] = i;
 			}
-			if (lhLit)
+		}
+		for (int k = 0; k < 5; k++)
+		{
+			int ci = bestIdx[k];
+			if (ci >= 0)
 			{
-				float dx = lhX - px, dz = lhZ - pz, d2 = dx * dx + dz * dz;
-				if (d2 < bestD2)
-				{
-					cOn = true;
-					lx = lhX; ly = lhY + 2.30f; lz = lhZ;
-					lr = 1.40f; lg = 1.18f; lb = 0.55f;
-				}
+				float fade = clamp01((6.0f - sqrtf(bestD2[k])) / 1.8f);
+				float lx = crystals[ci].x, ly = crystals[ci].y + 0.08f, lz = crystals[ci].z;
+				C3D_FVec crV = FVec4_New(
+					camView.r[0].x * lx + camView.r[0].y * ly + camView.r[0].z * lz + camView.r[0].w,
+					camView.r[1].x * lx + camView.r[1].y * ly + camView.r[1].z * lz + camView.r[1].w,
+					camView.r[2].x * lx + camView.r[2].y * ly + camView.r[2].z * lz + camView.r[2].w, 1.0f);
+				C3D_LightEnable(&crysLights[k], true);
+				C3D_LightPosition(&crysLights[k], &crV);
+				if (crystals[ci].nightOnly)
+					C3D_LightColor(&crysLights[k], 0.90f * fade, 0.42f * fade, 1.25f * fade);
+				else
+					C3D_LightColor(&crysLights[k], 0.25f * fade, 1.05f * fade, 1.25f * fade);
+			}
+			else
+			{
+				C3D_LightEnable(&crysLights[k], false);
 			}
 		}
-		if (cOn)
-		{
-			C3D_FVec crV = FVec4_New(
-				camView.r[0].x * lx + camView.r[0].y * ly + camView.r[0].z * lz + camView.r[0].w,
-				camView.r[1].x * lx + camView.r[1].y * ly + camView.r[1].z * lz + camView.r[1].w,
-				camView.r[2].x * lx + camView.r[2].y * ly + camView.r[2].z * lz + camView.r[2].w, 1.0f);
-			C3D_LightEnable(&crysLight, true);
-			C3D_LightPosition(&crysLight, &crV);
-			C3D_LightColor(&crysLight, lr, lg, lb);
-		}
-		else
-		{
-			C3D_LightEnable(&crysLight, false);
-		}
-	}
 
-	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_fProj, &projection);
-	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_fMv,   &camView);
-	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_fSwayU,   sinf(swayT), cosf(swayT), 0.0f, 0.0f);
-	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_fSwayAmp, 0.03f, 0.0f, 0.02f, 0.0f);
+		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_fProj, &projection);
+		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_fMv,   &camView);
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_fSwayU,   sinf(swayT), cosf(swayT), 0.0f, 0.0f);
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_fSwayAmp, 0.03f, 0.0f, 0.02f, 0.0f);
+		worldMvLoc = uLoc_fMv;
+	}
+	else
+	{
+		// Mode rapide : Vertex Lighting simple (vshader)
+		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &camView);
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_lightVec,     -lv[0], -lv[1], -lv[2], 0.0f);
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_lightHalfVec, -H[0],  -H[1],  -H[2],  0.0f);
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_lightClr,     cur[12], cur[13], cur[14], 1.0f);
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr,       amb[0], amb[1], amb[2], 1.0f);
+	}
 
 	// Terrain + Îlots + Phare / Cabane / Ruines
 	C3D_DrawArrays(GPU_TRIANGLES, OFF_ILE, ILE_VERTS);
 	C3D_DrawArrays(GPU_TRIANGLES, OFF_ISLETS, n_islets);
 	C3D_DrawArrays(GPU_TRIANGLES, OFF_LH, n_lh);
 
-	// Arbres + Décor (rochers/buissons/fleurs) + Joueur + Barque (toujours en Fragment Lighting)
+	// Arbres + Décor (rochers/buissons/fleurs) + Joueur + Barque
 	C3D_DrawArrays(GPU_TRIANGLES, OFF_TREES, n_trees * TREE_VERTS);
 	C3D_CullFace(GPU_CULL_NONE);
 	C3D_DrawArrays(GPU_TRIANGLES, OFF_PROPS, n_props);
@@ -2637,7 +2769,7 @@ static void sceneRender(float iod)
 		float bob = onGround ? (0.012f * fabsf(sinf(walkT))) : 0.0f;
 		Mtx_Translate(&m, px, py + bob, pz, true);
 		Mtx_RotateY(&m, pyaw, true);
-		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_fMv, &m);
+		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, worldMvLoc, &m);
 		C3D_DrawArrays(GPU_TRIANGLES, OFF_PLAYER, n_player);
 	}
 	{
@@ -2647,7 +2779,7 @@ static void sceneRender(float iod)
 		Mtx_Translate(&bm, boatX, by, boatZ, true);
 		Mtx_RotateY(&bm, boatYaw, true);
 		Mtx_RotateZ(&bm, 0.05f * sinf(waterT * 1.9f), true);
-		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_fMv, &bm);
+		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, worldMvLoc, &bm);
 		C3D_DrawArrays(GPU_TRIANGLES, OFF_BOAT, n_boat);
 	}
 
@@ -2684,6 +2816,7 @@ static void sceneRender(float iod)
 	}
 
 	// Ombres conformes au relief (surface ouverte -> sans culling)
+	if (gfxShadows)
 	{
 		float bright = fmaxf(cur[12], fmaxf(cur[13], cur[14]));
 		C3D_CullFace(GPU_CULL_NONE);
@@ -2735,91 +2868,98 @@ static void sceneRender(float iod)
 	}
 	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, amb[0], amb[1], amb[2], 1.0f);
 
-	// 3. --- Marquage Stencil (=1) avec un simple disque de 24 triangles (ultra léger GPU) ---
-	C3D_CullFace(GPU_CULL_NONE);
-	C3D_DepthTest(true, GPU_GREATER, (GPU_WRITEMASK)0);
-	C3D_StencilTest(true, GPU_ALWAYS, 1, 0xFF, 0xFF);
-	C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_REPLACE);
-	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &camView);
-	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_swayAmp, 0.0f, 0.0f, 0.0f, 0.0f);
-	C3D_DrawArrays(GPU_TRIANGLES, OFF_SEABED, SEABED_VERTS);
-
-	// 4. --- Réflexion planaire (miroir par rapport à y = WATER_Y) uniquement où stencil == 1 ---
-	C3D_StencilTest(true, GPU_EQUAL, 1, 0xFF, 0x00);
-	C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_KEEP);
-
-	C3D_Mtx reflRot, reflView;
-	Mtx_Copy(&reflRot, &camRot);
-	Mtx_Scale(&reflRot, 1.0f, -1.0f, 1.0f);
-	drawSky(&reflRot);
-
-	C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
-	C3D_CullFace(GPU_CULL_FRONT_CCW);   // miroir inverse le sens des triangles
-	C3D_FogGasMode(GPU_FOG, GPU_PLAIN_DENSITY, false);
-	C3D_TexBind(0, &pal_tex);
-	Mtx_Copy(&reflView, &camView);
-	Mtx_Translate(&reflView, 0.0f, 2.0f * WATER_Y, 0.0f, true);
-	Mtx_Scale(&reflView, 1.0f, -1.0f, 1.0f);
-
-	float lvr[3];
-	for (int i = 0; i < 3; i++)
-		lvr[i] = reflRot.r[i].x * Lw[0] + reflRot.r[i].y * Lw[1] + reflRot.r[i].z * Lw[2];
-	float Hr[3] = { lvr[0], lvr[1], lvr[2] + 1.0f };
-	normalize3(Hr);
-
-	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &reflView);
-	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_swayAmp,      0.03f, 0.0f, 0.02f, 0.0f);
-	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_lightVec,     -lvr[0], -lvr[1], -lvr[2], 0.0f);
-	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_lightHalfVec, -Hr[0],  -Hr[1],  -Hr[2],  0.0f);
-	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_lightClr,     cur[12], cur[13], cur[14], 1.0f);
-	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr,       amb[0], amb[1], amb[2], 1.0f);
-
-	// Île émergée + îlots + phare + mouettes + arbres réfléchis dans l'océan
-	C3D_DrawArrays(GPU_TRIANGLES, OFF_ILE, ILE_TOP_VERTS);
-	C3D_DrawArrays(GPU_TRIANGLES, OFF_ISLETS, n_islets);
-	C3D_DrawArrays(GPU_TRIANGLES, OFF_LH, n_lh);
-	C3D_DrawArrays(GPU_TRIANGLES, OFF_TREES, n_trees * TREE_VERTS);
-	C3D_CullFace(GPU_CULL_NONE);
-	C3D_DrawArrays(GPU_TRIANGLES, OFF_BIRDS, BIRD_VERTS);
-	C3D_CullFace(GPU_CULL_FRONT_CCW);
+	// 3 & 4. --- Réflexion planaire (miroir par rapport à y = WATER_Y) si activée ---
+	if (gfxWaterRefl)
 	{
-		C3D_Mtx cm;
-		Mtx_Copy(&cm, &reflRot);
-		Mtx_RotateY(&cm, cloudYaw, true);
-		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &cm);
-		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr,
-		              fmaxf(cur[9] * 1.4f, 0.22f), fmaxf(cur[10] * 1.4f, 0.22f), fmaxf(cur[11] * 1.5f, 0.28f), 1.0f);
-		C3D_DrawArrays(GPU_TRIANGLES, OFF_CLOUDS, n_clouds);
-	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, amb[0], amb[1], amb[2], 1.0f);
-	}
-	{
-		C3D_Mtx m;
-		Mtx_Copy(&m, &reflView);
-		float bob = 0.012f * fabsf(sinf(walkT));
-		Mtx_Translate(&m, px, py + bob, pz, true);
-		Mtx_RotateY(&m, pyaw, true);
-		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &m);
-		C3D_DrawArrays(GPU_TRIANGLES, OFF_PLAYER, n_player);
+		C3D_CullFace(GPU_CULL_NONE);
+		C3D_DepthTest(true, GPU_GREATER, (GPU_WRITEMASK)0);
+		C3D_StencilTest(true, GPU_ALWAYS, 1, 0xFF, 0xFF);
+		C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_REPLACE);
+		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &camView);
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_swayAmp, 0.0f, 0.0f, 0.0f, 0.0f);
+		C3D_DrawArrays(GPU_TRIANGLES, OFF_SEABED, SEABED_VERTS);
+
+		C3D_StencilTest(true, GPU_EQUAL, 1, 0xFF, 0x00);
+		C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_KEEP);
+
+		C3D_Mtx reflRot, reflView;
+		Mtx_Copy(&reflRot, &camRot);
+		Mtx_Scale(&reflRot, 1.0f, -1.0f, 1.0f);
+		drawSky(&reflRot);
+
+		C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
+		C3D_CullFace(GPU_CULL_FRONT_CCW);   // miroir inverse le sens des triangles
+		C3D_FogGasMode(GPU_FOG, GPU_PLAIN_DENSITY, false);
+		C3D_TexBind(0, &pal_tex);
+		Mtx_Copy(&reflView, &camView);
+		Mtx_Translate(&reflView, 0.0f, 2.0f * WATER_Y, 0.0f, true);
+		Mtx_Scale(&reflView, 1.0f, -1.0f, 1.0f);
+
+		float lvr[3];
+		for (int i = 0; i < 3; i++)
+			lvr[i] = reflRot.r[i].x * Lw[0] + reflRot.r[i].y * Lw[1] + reflRot.r[i].z * Lw[2];
+		float Hr[3] = { lvr[0], lvr[1], lvr[2] + 1.0f };
+		normalize3(Hr);
+
+		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &reflView);
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_swayAmp,      0.03f, 0.0f, 0.02f, 0.0f);
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_lightVec,     -lvr[0], -lvr[1], -lvr[2], 0.0f);
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_lightHalfVec, -Hr[0],  -Hr[1],  -Hr[2],  0.0f);
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_lightClr,     cur[12], cur[13], cur[14], 1.0f);
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr,       amb[0], amb[1], amb[2], 1.0f);
+
+		// Île émergée + îlots + phare + mouettes + arbres réfléchis dans l'océan
+		C3D_DrawArrays(GPU_TRIANGLES, OFF_ILE, ILE_TOP_VERTS);
+		C3D_DrawArrays(GPU_TRIANGLES, OFF_ISLETS, n_islets);
+		C3D_DrawArrays(GPU_TRIANGLES, OFF_LH, n_lh);
+		C3D_DrawArrays(GPU_TRIANGLES, OFF_TREES, n_trees * TREE_VERTS);
+		C3D_CullFace(GPU_CULL_NONE);
+		C3D_DrawArrays(GPU_TRIANGLES, OFF_BIRDS, BIRD_VERTS);
+		C3D_CullFace(GPU_CULL_FRONT_CCW);
+		{
+			C3D_Mtx cm;
+			Mtx_Copy(&cm, &reflRot);
+			Mtx_RotateY(&cm, cloudYaw, true);
+			C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &cm);
+			C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr,
+			              fmaxf(cur[9] * 1.4f, 0.22f), fmaxf(cur[10] * 1.4f, 0.22f), fmaxf(cur[11] * 1.5f, 0.28f), 1.0f);
+			C3D_DrawArrays(GPU_TRIANGLES, OFF_CLOUDS, n_clouds);
+			C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, amb[0], amb[1], amb[2], 1.0f);
+		}
+		{
+			C3D_Mtx m;
+			Mtx_Copy(&m, &reflView);
+			float bob = 0.012f * fabsf(sinf(walkT));
+			Mtx_Translate(&m, px, py + bob, pz, true);
+			Mtx_RotateY(&m, pyaw, true);
+			C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &m);
+			C3D_DrawArrays(GPU_TRIANGLES, OFF_PLAYER, n_player);
+		}
+		{
+			C3D_Mtx bm;
+			Mtx_Copy(&bm, &reflView);
+			float by = WATER_Y + 0.012f * sinf(waterT * 1.6f);
+			Mtx_Translate(&bm, boatX, by, boatZ, true);
+			Mtx_RotateY(&bm, boatYaw, true);
+			Mtx_RotateZ(&bm, 0.05f * sinf(waterT * 1.9f), true);
+			C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &bm);
+			C3D_DrawArrays(GPU_TRIANGLES, OFF_BOAT, n_boat);
+		}
+		drawCrystals(&reflView, amb);
 	}
 
-	// Barque réfléchie
-	{
-		C3D_Mtx bm;
-		Mtx_Copy(&bm, &reflView);
-		float by = WATER_Y + 0.012f * sinf(waterT * 1.6f);
-		Mtx_Translate(&bm, boatX, by, boatZ, true);
-		Mtx_RotateY(&bm, boatYaw, true);
-		Mtx_RotateZ(&bm, 0.05f * sinf(waterT * 1.9f), true);
-		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &bm);
-		C3D_DrawArrays(GPU_TRIANGLES, OFF_BOAT, n_boat);
-	}
-	drawCrystals(&reflView, amb);
-
-	// 5. --- Surface d'eau "RTX" : Fragment Lighting + Normal Map 128x128 + Fresnel + Spéculaire ---
+	// 5. --- Surface d'eau : Mode RTX (Normal Map 128x128 + Fresnel + Spéculaire) ou Mode Rapide ---
+	if (gfxWaterRtx)
 	{
 		C3D_CullFace(GPU_CULL_NONE);
 		C3D_BindProgram(&wProgram);
-		C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR); // recouvre exactement stencil == 1
+		if (gfxWaterRefl)
+			C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR); // recouvre exactement stencil == 1
+		else
+		{
+			C3D_StencilTest(false, GPU_ALWAYS, 0, 0xFF, 0x00);
+			C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
+		}
 
 		// Quaternion espace tangent de l'eau (N=(0,1,0), T=(1,0,0), B=(0,0,-1)) en repère vue
 		C3D_Mtx tbn;
@@ -2868,7 +3008,32 @@ static void sceneRender(float iod)
 		C3D_TexEnvSrc(e2, C3D_Alpha, GPU_PREVIOUS, 0, 0);
 		C3D_TexEnvFunc(e2, C3D_Alpha, GPU_REPLACE);
 
-		C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ONE_MINUS_SRC_ALPHA, GPU_ONE, GPU_ONE_MINUS_SRC_ALPHA);
+		if (gfxWaterRefl)
+			C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ONE_MINUS_SRC_ALPHA, GPU_ONE, GPU_ONE_MINUS_SRC_ALPHA);
+		else
+			C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+		C3D_DrawArrays(GPU_TRIANGLES, OFF_SEA, SEA_VERTS);
+	}
+	else
+	{
+		// Eau rapide (Vertex Lighting sans normal map)
+		C3D_CullFace(GPU_CULL_NONE);
+		if (gfxWaterRefl)
+			C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
+		else
+		{
+			C3D_StencilTest(false, GPU_ALWAYS, 0, 0xFF, 0x00);
+			C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
+		}
+		C3D_TexBind(0, &water_tex);
+		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &camView);
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_swayU,    sinf(waterT), cosf(waterT), 0.0f, 0.0f);
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_swayAmp,  0.0f, 0.012f, 0.0f, 0.0f);
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_uvOffset, waterT * 0.024f, waterT * 0.016f, 0.0f, 0.0f);
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_lightVec,     -lv[0], -lv[1], -lv[2], 0.0f);
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_lightHalfVec, -H[0],  -H[1],  -H[2],  0.0f);
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_lightClr,     cur[12], cur[13], cur[14], 1.0f);
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr,       amb[0] * 0.85f, amb[1] * 0.95f, amb[2] * 1.05f, gfxWaterRefl ? 0.62f : 1.0f);
 		C3D_DrawArrays(GPU_TRIANGLES, OFF_SEA, SEA_VERTS);
 	}
 
@@ -2922,6 +3087,13 @@ static void sceneRender(float iod)
 				C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &fm2);
 				C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, 1.0f, 0.55f, 0.15f, 0.90f * ffVis);
 				C3D_DrawArrays(GPU_TRIANGLES, OFF_SUN, SUN_VERTS);
+				if (gfxBloom)
+				{
+					Mtx_Scale(&fm2, 2.4f, 2.4f, 1.0f);
+					C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &fm2);
+					C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, 1.0f, 0.42f, 0.08f, 0.42f * ffVis);
+					C3D_DrawArrays(GPU_TRIANGLES, OFF_SUN, SUN_VERTS);
+				}
 			}
 		}
 		// Faisceau tournant du Grand Phare : éteint tant qu'il n'est pas rallumé (ou halo faible d'alerte la nuit)
@@ -2994,6 +3166,26 @@ static void sceneRender(float iod)
 			else            C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, 1.0f, 0.85f, 0.25f, (1.0f - p) * 0.95f);
 			C3D_DrawArrays(GPU_TRIANGLES, OFF_RING, RING_VERTS);
 		}
+		// Bloom atmosphérique / éblouissement solaire (quand on regarde vers le soleil)
+		if (gfxBloom && sunElev > -0.06f)
+		{
+			float sx = camRot.r[0].x * sunDir[0] + camRot.r[0].y * sunDir[1] + camRot.r[0].z * sunDir[2];
+			float sy = camRot.r[1].x * sunDir[0] + camRot.r[1].y * sunDir[1] + camRot.r[1].z * sunDir[2];
+			float sz = camRot.r[2].x * sunDir[0] + camRot.r[2].y * sunDir[1] + camRot.r[2].z * sunDir[2];
+			float glare = clamp01((-sz - 0.30f) / 0.70f) * clamp01((sunElev + 0.06f) * 8.0f);
+			if (glare > 0.01f)
+			{
+				C3D_FogGasMode(GPU_NO_FOG, GPU_PLAIN_DENSITY, false);
+				C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
+				C3D_Mtx gm;
+				Mtx_Identity(&gm);
+				Mtx_Translate(&gm, sx * 1.4f, sy * 1.4f, -1.2f, true);
+				Mtx_Scale(&gm, 0.22f, 0.22f, 1.0f);
+				C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &gm);
+				C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, cur[12], cur[13] * 0.85f, cur[14] * 0.60f, glare * glare * 0.30f);
+				C3D_DrawArrays(GPU_TRIANGLES, OFF_SUN, SUN_VERTS);
+			}
+		}
 		// Flammes des 3 braseros allumés (Île des Ruines) + courants ascendants (Île Volcan)
 		for (int b = 0; b < 3; b++)
 		{
@@ -3053,7 +3245,8 @@ static void sceneExit(void)
 	C3D_TexDelete(&water_tex);
 	C3D_TexDelete(&water_norm_tex);
 	linearFree(vbo);
-	if (tex_staging) { linearFree(tex_staging); tex_staging = NULL; }
+	if (pal_staging)   { linearFree(pal_staging);   pal_staging   = NULL; }
+	if (water_staging) { linearFree(water_staging); water_staging = NULL; }
 	shaderProgramFree(&fProgram);
 	DVLB_Free(fshader_dvlb);
 	shaderProgramFree(&wProgram);
@@ -3113,18 +3306,59 @@ int main()
 				firstPerson = !firstPerson;
 				camPitch = firstPerson ? 0.05f : 0.45f;
 			}
-			// 4 boutons tactiles (ou fermer le dialogue si ouvert)
+			// Boutons tactiles (Menu GFX ou barre principale / dialogue)
 			if (kDown & KEY_TOUCH)
 			{
 				touchPosition tp;
 				hidTouchRead(&tp);
-				if (tp.py >= 180)
+				if (inGfxMenu)
+				{
+					if (tp.py >= 34 && tp.py < 176)
+					{
+						int row = (tp.py - 34) / 36;
+						int col = (tp.px >= 160) ? 1 : 0;
+						int idx = row * 2 + col;
+						switch (idx)
+						{
+							case 0: gfxFragLight   = !gfxFragLight;   break;
+							case 1: gfxPointLights = !gfxPointLights; break;
+							case 2: gfxAO          = !gfxAO;          break;
+							case 3: gfxRimLight    = !gfxRimLight;    break;
+							case 4: gfxWaterRefl   = !gfxWaterRefl;   break;
+							case 5: gfxWaterRtx    = !gfxWaterRtx;    break;
+							case 6: gfxShadows     = !gfxShadows;     break;
+							case 7: gfxBloom       = !gfxBloom;       break;
+						}
+					}
+					else if (tp.py >= 180)
+					{
+						if (tp.px < 108)
+						{
+							// Preset PERF 60 : fluide à 60 FPS même en 3D sur Old 3DS
+							gfxFragLight = true; gfxPointLights = true; gfxAO = true; gfxRimLight = false;
+							gfxWaterRefl = false; gfxWaterRtx = true; gfxShadows = true; gfxBloom = false;
+						}
+						else if (tp.px < 212)
+						{
+							// Preset ULTRA RTX : tous les effets activés !
+							gfxFragLight = true; gfxPointLights = true; gfxAO = true; gfxRimLight = true;
+							gfxWaterRefl = true; gfxWaterRtx = true; gfxShadows = true; gfxBloom = true;
+						}
+						else
+						{
+							inGfxMenu = false;
+						}
+					}
+					lastUi = 0;
+				}
+				else if (tp.py >= 180)
 				{
 					if (dlgTimer > 0.0f) { dlgTimer = 0.0f; }
-					else if (tp.px < 83)  paused = !paused;
-					else if (tp.px < 160) { dayOnly = !dayOnly; if (dayOnly && (tod < 0.22f || tod > 0.79f)) tod = 0.24f; }
-					else if (tp.px < 237) toggleWide = true;
-					else { firstPerson = !firstPerson; camPitch = firstPerson ? 0.05f : 0.45f; }
+					else if (tp.px < 67)  paused = !paused;
+					else if (tp.px < 129) { dayOnly = !dayOnly; if (dayOnly && (tod < 0.22f || tod > 0.79f)) tod = 0.24f; }
+					else if (tp.px < 191) toggleWide = true;
+					else if (tp.px < 253) { firstPerson = !firstPerson; camPitch = firstPerson ? 0.05f : 0.45f; }
+					else inGfxMenu = true;
 					lastUi = 0;
 				}
 			}
@@ -3257,7 +3491,10 @@ int main()
 				px, pz, camYaw, boatX, boatZ,
 				inBoat, nearBoat, canLand, nearNpc, nearLh,
 				sunElev < 0.08f, paused, dayOnly, wideMode, firstPerson, iod > 0.0f,
-				inTitle, lhLit, dlgTimer > 0.0f, dlg1, dlg2, dlg3, qhint,
+				inTitle, lhLit, dlgTimer > 0.0f, inGfxMenu,
+				gfxFragLight, gfxPointLights, gfxAO, gfxRimLight,
+				gfxWaterRefl, gfxWaterRtx, gfxShadows, gfxBloom,
+				dlg1, dlg2, dlg3, qhint,
 				tod, sat, playTimer, bestTime,
 				crystalsGot, NB_CRYSTALS, playerHp, PLAYER_MAX_HP, showBossHp, bossMaxHp, gameWon,
 				curFps, curCpu, curGpu, curCmd,

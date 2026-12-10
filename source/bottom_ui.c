@@ -213,6 +213,51 @@ void bottomDraw(const BottomState* st)
 		return;
 	}
 
+	// Page Réglages Graphiques (RTX / Perfs en temps réel)
+	if (st->inGfxMenu)
+	{
+		char sbuf[48];
+		fillRect(fb, 6, 6, 308, 22, 20, 32, 52);
+		drawBox(fb, 6, 6, 308, 22, 80, 140, 195);
+		drawText(fb, 12, 13, "REGLAGES GFX", 255, 226, 110);
+		snprintf(sbuf, sizeof(sbuf), "FPS:%2d CPU:%2.0f%% GPU:%3.0f%%", st->fps, st->cpu, st->gpu);
+		u8 gr = st->gpu > 100.0f ? 255 : (st->gpu > 85.0f ? 255 : 130);
+		u8 gg = st->gpu > 100.0f ? 100 : (st->gpu > 85.0f ? 220 : 245);
+		u8 gb = st->gpu > 100.0f ? 100 : 140;
+		drawText(fb, 112, 13, sbuf, gr, gg, gb);
+
+		const char* labels[8] = {
+			st->gfxFragLight   ? "FRAG LIGHT : ON"  : "FRAG LIGHT : OFF",
+			st->gfxPointLights ? "LUMIERE DYN: ON"  : "LUMIERE DYN: OFF",
+			st->gfxAO          ? "AMBIENT OCC: ON"  : "AMBIENT OCC: OFF",
+			st->gfxRimLight    ? "RIM LIGHT  : ON"  : "RIM LIGHT  : OFF",
+			st->gfxWaterRefl   ? "REFLETS EAU: ON"  : "REFLETS EAU: OFF",
+			st->gfxWaterRtx    ? "EAU RTX    : ON"  : "EAU RTX    : OFF",
+			st->gfxShadows     ? "OMBRES SOL : ON"  : "OMBRES SOL : OFF",
+			st->gfxBloom       ? "BLOOM/HALO : ON"  : "BLOOM/HALO : OFF",
+		};
+		const bool vals[8] = {
+			st->gfxFragLight, st->gfxPointLights, st->gfxAO, st->gfxRimLight,
+			st->gfxWaterRefl, st->gfxWaterRtx, st->gfxShadows, st->gfxBloom
+		};
+		for (int i = 0; i < 8; i++)
+		{
+			int col = i & 1, row = i >> 1;
+			int bx = 8 + col * 154;
+			int by = 34 + row * 36;
+			drawButton(fb, bx, by, 148, 30, labels[i], vals[i]);
+		}
+
+		// Presets + Retour en bas
+		drawButton(fb,   8, 186, 96, 44, "PERF 60",   false);
+		drawButton(fb, 112, 186, 96, 44, "ULTRA RTX", true);
+		drawButton(fb, 216, 186, 96, 44, "RETOUR",    false);
+
+		memcpy(hwfb, backbuf, sizeof(backbuf));
+		gfxFlushBuffers();
+		return;
+	}
+
 	// 2. Carte visuelle à droite (zoom île ou vue archipel)
 	bool archipel = st->inBoat || (st->px * st->px + st->pz * st->pz > 4.0f * 4.0f);
 	float range = archipel ? 25.0f : 3.6f;
@@ -365,10 +410,11 @@ void bottomDraw(const BottomState* st)
 	}
 	else
 	{
-		drawButton(fb,   8, 186, 73, 44, st->paused      ? "PLAY"  : "PAUSE", st->paused);
-		drawButton(fb,  85, 186, 73, 44, st->dayOnly     ? "JOUR"  : "24H",   st->dayOnly);
-		drawButton(fb, 162, 186, 73, 44, st->wideMode    ? "3D/2D" : "WIDE",  st->wideMode);
-		drawButton(fb, 239, 186, 73, 44, st->firstPerson ? "3E P." : "1RE P.", st->firstPerson);
+		drawButton(fb,   7, 186, 58, 44, st->paused      ? "PLAY"  : "PAUSE", st->paused);
+		drawButton(fb,  69, 186, 58, 44, st->dayOnly     ? "JOUR"  : "24H",   st->dayOnly);
+		drawButton(fb, 131, 186, 58, 44, st->wideMode    ? "3D/2D" : "WIDE",  st->wideMode);
+		drawButton(fb, 193, 186, 58, 44, st->firstPerson ? "3E P." : "1RE P.", st->firstPerson);
+		drawButton(fb, 255, 186, 58, 44, "GFX",   false);
 	}
 
 	memcpy(hwfb, backbuf, sizeof(backbuf));
