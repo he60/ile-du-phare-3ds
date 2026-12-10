@@ -1,4 +1,4 @@
-#include <3ds.h>
+﻿#include <3ds.h>
 #include <citro3d.h>
 #include <string.h>
 #include <stdio.h>
@@ -166,7 +166,8 @@ static float ground(float x, float z)
 }
 
 static float world_ground(float x, float z);
-static bool walkable(float x, float z) { return world_ground(x, z) > WATER_Y + 0.005f; }
+static bool on_pier(float x, float z) { return fabsf(x) < 0.24f && z >= 2.15f && z <= 2.82f; }
+static bool walkable(float x, float z) { return on_pier(x, z) || world_ground(x, z) > WATER_Y + 0.005f; }
 
 static void top_vertex(vertex* v, int i, int k)
 {
@@ -934,10 +935,23 @@ static vertex lh_mesh[LH_MAX];
 static int    n_lh = 0;
 static vertex beam_mesh[BEAM_VERTS];
 static float  lhX = 0.0f, lhY = 0.0f, lhZ = 0.0f;
-static float  npcX = 0.38f, npcZ = 2.08f, campX = -0.25f, campZ = 1.75f;
+static float  npcX = -0.35f, npcZ = 1.62f, campX = -0.52f, campZ = 1.48f;
 static bool   inTitle = true, lhLit = false, nearNpc = false, nearLh = false;
 static float  titleYaw = 0.0f, bestTime = 0.0f, dlgTimer = 0.0f;
 static const char *dlg1 = NULL, *dlg2 = NULL, *dlg3 = NULL;
+
+// Énigme des 3 braseros sur l'Île des Ruines (îlot 0) -> débloque l'Onde Solaire améliorée (x2 dégâts)
+static float  brazierPos[3][2];
+static bool   brazierLit[3] = { false, false, false };
+static bool   solarBoost = false;
+
+// Courants ascendants (parapente) sur l'Île Volcan (îlot 3)
+static float  updraftPos[2][2];
+
+// Boss Final : Gardien d'Ombre Géant au pied du Grand Phare (îlot 1)
+static bool   bossAlive = true;
+static float  bossX = 0.0f, bossY = 0.0f, bossZ = 0.0f, bossVx = 0.0f, bossVz = 0.0f, bossHitT = 0.0f, bossPopT = 0.0f;
+static int    bossHp = 10, bossMaxHp = 10;
 
 static void showDialog(const char* l1, const char* l2, const char* l3)
 {
@@ -1270,27 +1284,54 @@ static void init_birds_and_lh(void)
 	add_octa(lh_mesh, &n_lh, LH_MAX, lhX, lhY + 2.30f, lhZ, 0.19f, 0.18f, 0.19f, 0.0f, C_YELLOW);
 	add_octa(lh_mesh, &n_lh, LH_MAX, lhX, lhY + 2.60f, lhZ, 0.24f, 0.22f, 0.24f, 0.0f, C_RED);
 
-	// Village sur l'île principale : Ponton en bois devant la barque + Cabane du Gardien + Feu de camp + PNJ Gardien
-	add_octa(lh_mesh, &n_lh, LH_MAX, 0.0f, WATER_Y + 0.03f, 2.55f, 0.22f, 0.03f, 0.42f, 0.0f, C_TRUNK);
-	// Cabane du Gardien (murs blancs + toit rouge + porte bois)
-	float hx = -0.68f, hz = 1.85f, hy = ground(hx, hz) - 0.03f;
+	// Village sur l'île principale : Vrai ponton rectangulaire en planches + Cabane + Feu de camp + PNJ Gardien
+	{
+		float py0 = WATER_Y + 0.06f;
+		float p0[3] = {-0.22f, py0, 2.20f}, p1[3] = {0.22f, py0, 2.20f};
+		float p2[3] = { 0.22f, py0, 2.82f}, p3[3] = {-0.22f, py0, 2.82f};
+		const float ctrP[3] = { 0.0f, -1.0f, 2.50f };
+		flat_tri(&lh_mesh[n_lh], p0, p1, p2, C_TRUNK, ctrP); n_lh += 3;
+		flat_tri(&lh_mesh[n_lh], p0, p2, p3, C_TRUNK, ctrP); n_lh += 3;
+	}
+	// Cabane du Gardien (murs blancs + toit rouge)
+	float hx = -0.88f, hz = 1.65f, hy = ground(hx, hz) - 0.03f;
 	add_octa(lh_mesh, &n_lh, LH_MAX, hx, hy + 0.18f, hz, 0.28f, 0.20f, 0.26f, 0.35f, C_WHITE);
 	add_octa(lh_mesh, &n_lh, LH_MAX, hx, hy + 0.40f, hz, 0.36f, 0.18f, 0.34f, 0.35f, C_RED);
 	// Bûches du feu de camp devant la cabane
 	float cy = ground(campX, campZ);
 	add_octa(lh_mesh, &n_lh, LH_MAX, campX, cy + 0.02f, campZ, 0.10f, 0.03f, 0.04f, 0.4f, C_TRUNK);
 	add_octa(lh_mesh, &n_lh, LH_MAX, campX, cy + 0.02f, campZ, 0.10f, 0.03f, 0.04f, 1.9f, C_TRUNK);
-	// PNJ Gardien du Phare (debout près du ponton, tunique bleue + tête + chapeau doré)
+	// PNJ Gardien du Phare (debout devant sa cabane, loin de la barque)
 	float ny = ground(npcX, npcZ);
 	add_octa(lh_mesh, &n_lh, LH_MAX, npcX, ny + 0.09f, npcZ, 0.065f, 0.10f, 0.065f, 0.0f, C_BLUE);
 	add_octa(lh_mesh, &n_lh, LH_MAX, npcX, ny + 0.18f, npcZ, 0.042f, 0.042f, 0.042f, 0.0f, C_SKIN);
 	add_octa(lh_mesh, &n_lh, LH_MAX, npcX, ny + 0.23f, npcZ, 0.075f, 0.045f, 0.075f, 0.0f, C_YELLOW);
 
-	// Arche / Ruines antiques sur l'îlot 0 (Nord-Est)
+	// Arche / Ruines antiques + 3 Braseros sur l'îlot 0 (Nord-Est)
 	float rx = islet_pos[0][0], rz = islet_pos[0][1], ry = islet_ground(rx, rz) - 0.05f;
 	add_octa(lh_mesh, &n_lh, LH_MAX, rx - 0.32f, ry + 0.32f, rz, 0.09f, 0.38f, 0.09f, 0.0f, C_ROCK2);
 	add_octa(lh_mesh, &n_lh, LH_MAX, rx + 0.32f, ry + 0.32f, rz, 0.09f, 0.38f, 0.09f, 0.0f, C_ROCK2);
 	add_octa(lh_mesh, &n_lh, LH_MAX, rx,         ry + 0.68f, rz, 0.45f, 0.09f, 0.12f, 0.0f, C_ROCK2);
+	for (int b = 0; b < 3; b++)
+	{
+		float ba = b * (2.0f * M_PI / 3.0f) + 0.5f;
+		brazierPos[b][0] = rx + cosf(ba) * 1.15f;
+		brazierPos[b][1] = rz + sinf(ba) * 1.15f;
+		brazierLit[b] = false;
+		float by = islet_ground(brazierPos[b][0], brazierPos[b][1]);
+		add_octa(lh_mesh, &n_lh, LH_MAX, brazierPos[b][0], by + 0.12f, brazierPos[b][1], 0.10f, 0.15f, 0.10f, 0.0f, C_ROCK);
+	}
+	solarBoost = false;
+
+	// Courants ascendants (parapente) sur l'Île Volcan (îlot 3)
+	updraftPos[0][0] = islet_pos[3][0] - 1.35f; updraftPos[0][1] = islet_pos[3][1] - 0.85f;
+	updraftPos[1][0] = islet_pos[3][0] + 1.25f; updraftPos[1][1] = islet_pos[3][1] + 0.95f;
+
+	// Boss Final devant le Grand Phare (îlot 1)
+	bossX = islet_pos[1][0] - 0.55f;
+	bossZ = islet_pos[1][1] - 0.35f;
+	bossY = islet_ground(bossX, bossZ);
+	bossHp = bossMaxHp = 10; bossAlive = true; bossVx = bossVz = 0.0f; bossHitT = bossPopT = 0.0f;
 
 	// Faisceau tournant du phare : 2 quads croisés qui s'élargissent sur 14 unités le long de -Z
 	const float L = 14.0f, r0 = 0.12f, r1 = 1.65f;
@@ -1596,11 +1637,11 @@ static void gameUpdate(float ix, float iy, float camTurnX, float camTurnY, bool 
 
 	// Proximité du Gardien, du Grand Phare, de la barque, ou d'une plage
 	float ndx = px - npcX, ndz = pz - npcZ;
-	nearNpc = !inBoat && (ndx * ndx + ndz * ndz < 0.72f * 0.72f);
+	nearNpc = !inBoat && (ndx * ndx + ndz * ndz < 0.65f * 0.65f);
 	float ldx = px - lhX, ldz = pz - lhZ;
-	nearLh = !inBoat && !lhLit && (ldx * ldx + ldz * ldz < 0.95f * 0.95f);
+	nearLh = !inBoat && !lhLit && !bossAlive && (ldx * ldx + ldz * ldz < 1.05f * 1.05f);
 	float bdx = px - boatX, bdz = pz - boatZ;
-	nearBoat = !inBoat && !nearNpc && (bdx * bdx + bdz * bdz < 0.85f * 0.85f);
+	nearBoat = !inBoat && !nearNpc && (bdx * bdx + bdz * bdz < 1.08f * 1.08f);
 	canLand = false;
 	if (inBoat)
 	{
@@ -1693,15 +1734,31 @@ static void gameUpdate(float ix, float iy, float camTurnX, float camTurnY, bool 
 	}
 	else
 	{
-		// Saut + parapente (maintenir L en l'air en descendant pour planer !)
+		// Saut + parapente + courants ascendants (Île Volcan)
 		if (jumpDown && onGround) { vy = 1.75f; onGround = false; audioPlayJump(); }
 		bool gliding = !onGround && jumpHeld && vy < 0.0f;
-		vy -= (gliding ? 1.1f : 5.2f) * dt;
-		if (gliding && vy < -0.35f) vy = -0.35f;
+		bool inUpdraft = false;
+		for (int u = 0; u < 2; u++)
+		{
+			float udx = px - updraftPos[u][0], udz = pz - updraftPos[u][1];
+			if (udx * udx + udz * udz < 0.65f * 0.65f) { inUpdraft = true; break; }
+		}
+		if (inUpdraft && jumpHeld)
+		{
+			vy += 7.5f * dt;
+			if (vy > 2.2f) vy = 2.2f;
+			onGround = false;
+			gliding = true;
+		}
+		else
+		{
+			vy -= (gliding ? 1.1f : 5.2f) * dt;
+			if (gliding && vy < -0.35f) vy = -0.35f;
+		}
 
 		if (moving)
 		{
-			float spd = (gliding ? 1.15f : (run ? 0.95f : 0.48f)) * dt;
+			float spd = (gliding ? 1.25f : (run ? 0.95f : 0.48f)) * dt;
 			float nx = px + mx * spd, nz = pz + mz * spd;
 			if (walkable(nx, pz)) px = nx;
 			if (walkable(px, nz)) pz = nz;
@@ -1715,7 +1772,7 @@ static void gameUpdate(float ix, float iy, float camTurnX, float camTurnY, bool 
 		}
 
 		py += vy * dt;
-		float gy = world_ground(px, pz);
+		float gy = on_pier(px, pz) ? fmaxf(world_ground(px, pz), WATER_Y + 0.06f) : world_ground(px, pz);
 		if (py <= gy) { py = gy; vy = 0.0f; onGround = true; }
 	}
 
@@ -1726,22 +1783,99 @@ static void gameUpdate(float ix, float iy, float camTurnX, float camTurnY, bool 
 	if (!inBoat && atkDown && atkCd <= 0.0f)
 	{
 		atkT  = 0.28f;
-		atkCd = 0.45f;
+		atkCd = 0.42f;
 		audioPlayAttack();
+		float atkR = solarBoost ? 1.25f : 0.95f;
+		int   dmg  = solarBoost ? 2 : 1;
+		// 1) Frapper les Ombres normales
 		for (int i = 0; i < NB_ENEMIES; i++)
 		{
 			Enemy* E = &enemies[i];
 			if (!E->alive) continue;
 			float dx = E->x - px, dz = E->z - pz, d2 = dx * dx + dz * dz;
-			if (d2 < 0.95f * 0.95f)
+			if (d2 < atkR * atkR)
 			{
-				E->hp--;
+				E->hp -= dmg;
 				E->hitT = 0.25f;
 				float d = sqrtf(d2) + 0.01f;
 				E->vx = (dx / d) * 2.8f;
 				E->vz = (dz / d) * 2.8f;
 				audioPlayHit();
 				if (E->hp <= 0) { E->alive = false; E->popT = 1.0f; }
+			}
+		}
+		// 2) Allumer les 3 braseros sur l'Île des Ruines
+		for (int b = 0; b < 3; b++)
+		{
+			if (brazierLit[b]) continue;
+			float dx = brazierPos[b][0] - px, dz = brazierPos[b][1] - pz;
+			if (dx * dx + dz * dz < atkR * atkR)
+			{
+				brazierLit[b] = true;
+				audioPlayCrystal(false);
+				if (brazierLit[0] && brazierLit[1] && brazierLit[2] && !solarBoost)
+				{
+					solarBoost = true;
+					audioPlayWin();
+					showDialog("ENIGME DES RUINES RESOLUE !", "ONDE SOLAIRE AMELIOREE DEBLOQUEE !", "(DEGATS X2 ET PORTEE AUGMENTEE !)");
+				}
+			}
+		}
+		// 3) Frapper le Boss Final du Phare
+		if (bossAlive)
+		{
+			float dx = bossX - px, dz = bossZ - pz, d2 = dx * dx + dz * dz;
+			if (d2 < (atkR + 0.25f) * (atkR + 0.25f))
+			{
+				bossHp -= dmg;
+				bossHitT = 0.25f;
+				float d = sqrtf(d2) + 0.01f;
+				bossVx = (dx / d) * 2.4f; bossVz = (dz / d) * 2.4f;
+				audioPlayHit();
+				if (bossHp <= 0)
+				{
+					bossHp = 0; bossAlive = false; bossPopT = 1.0f;
+					audioPlayWin();
+					showDialog("GARDIEN D'OMBRE VAINCU !", "LE GRAND PHARE EST LIBERE !", "APPUIE SUR L DEVANT LE PHARE !");
+				}
+			}
+		}
+	}
+
+	// IA du Boss Final du Grand Phare (îlot 1)
+	if (bossHitT > 0.0f) bossHitT = fmaxf(0.0f, bossHitT - dt);
+	if (bossPopT > 0.0f) bossPopT = fmaxf(0.0f, bossPopT - dt * 1.6f);
+	if (bossAlive)
+	{
+		float dx = px - bossX, dz = pz - bossZ;
+		float dist = sqrtf(dx * dx + dz * dz);
+		float tx = islet_pos[1][0] - 0.55f + cosf(waterT * 0.8f) * 0.7f;
+		float tz = islet_pos[1][1] - 0.35f + sinf(waterT * 0.7f) * 0.7f;
+		float spd = 0.42f;
+		if (!inBoat && dist < 3.4f) { tx = px; tz = pz; spd = (bossHp <= 5) ? 0.78f : 0.58f; }
+		float mdx = tx - bossX, mdz = tz - bossZ, md = sqrtf(mdx * mdx + mdz * mdz);
+		float mvx = (md > 0.05f) ? (mdx / md) * spd : 0.0f;
+		float mvz = (md > 0.05f) ? (mdz / md) * spd : 0.0f;
+		float nx = bossX + (mvx + bossVx) * dt, nz = bossZ + (mvz + bossVz) * dt;
+		if (walkable(nx, bossZ)) bossX = nx;
+		if (walkable(bossX, nz)) bossZ = nz;
+		bossVx *= fmaxf(0.0f, 1.0f - dt * 5.0f);
+		bossVz *= fmaxf(0.0f, 1.0f - dt * 5.0f);
+		bossY = world_ground(bossX, bossZ);
+
+		if (!inBoat && invulnT <= 0.0f && dist < 0.42f && fabsf(py - bossY) < 0.45f)
+		{
+			playerHp--;
+			invulnT = 1.3f;
+			audioPlayHurt();
+			float id = dist + 0.01f;
+			kbX = (dx / id) * 3.0f; kbZ = (dz / id) * 3.0f;
+			if (playerHp <= 0)
+			{
+				playerHp = PLAYER_MAX_HP;
+				px = 0.0f; pz = 1.2f; py = world_ground(px, pz);
+				kbX = kbZ = 0.0f;
+				showDialog("VAINCU PAR LE BOSS DU PHARE...", "ALLUME LES 3 BRASEROS DES RUINES (NE)", "POUR DOUBLER LA PUISSANCE DE R !");
 			}
 		}
 	}
@@ -2265,7 +2399,7 @@ static void sceneRender(float iod)
 		              fmaxf(cur[9] * 1.4f, 0.22f), fmaxf(cur[10] * 1.4f, 0.22f), fmaxf(cur[11] * 1.5f, 0.28f), 1.0f);
 		C3D_DrawArrays(GPU_TRIANGLES, OFF_CLOUDS, n_clouds);
 		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &camView);
-		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, amb[0], amb[1], amb[2], 1.0f);
+	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, amb[0], amb[1], amb[2], 1.0f);
 	}
 
 	// Ombres conformes au relief (surface ouverte -> sans culling)
@@ -2330,6 +2464,22 @@ static void sceneRender(float iod)
 			C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, 0.25f, 0.08f, 0.35f, 1.0f);
 		C3D_DrawArrays(GPU_TRIANGLES, OFF_ENEMY, n_enemy_v);
 	}
+	// Boss Final du Grand Phare (colosse x2.4)
+	if (bossAlive)
+	{
+		C3D_Mtx em;
+		Mtx_Copy(&em, &camView);
+		float hop = 0.09f * fabsf(sinf(waterT * 2.4f));
+		Mtx_Translate(&em, bossX, bossY + hop, bossZ, true);
+		Mtx_RotateY(&em, atan2f(-(px - bossX), -(pz - bossZ)), true);
+		Mtx_Scale(&em, 2.4f, 2.4f, 2.4f);
+		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &em);
+		if (bossHitT > 0.0f)
+			C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, 1.0f, 1.0f, 1.0f, 1.0f);
+		else
+			C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, 0.45f, 0.05f, 0.25f, 1.0f);
+		C3D_DrawArrays(GPU_TRIANGLES, OFF_ENEMY, n_enemy_v);
+	}
 	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, amb[0], amb[1], amb[2], 1.0f);
 
 	// 3. --- Marquage Stencil (=1) avec un simple disque de 24 triangles (ultra léger GPU) ---
@@ -2387,7 +2537,7 @@ static void sceneRender(float iod)
 		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr,
 		              fmaxf(cur[9] * 1.4f, 0.22f), fmaxf(cur[10] * 1.4f, 0.22f), fmaxf(cur[11] * 1.5f, 0.28f), 1.0f);
 		C3D_DrawArrays(GPU_TRIANGLES, OFF_CLOUDS, n_clouds);
-		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, amb[0], amb[1], amb[2], 1.0f);
+	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, amb[0], amb[1], amb[2], 1.0f);
 	}
 	{
 		C3D_Mtx m;
@@ -2577,18 +2727,50 @@ static void sceneRender(float iod)
 				C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, 0.25f, 0.95f, 1.0f, al);
 			C3D_DrawArrays(GPU_TRIANGLES, OFF_SUN, SUN_VERTS);
 		}
-		// Onde Solaire d'attaque (anneau doré en expansion autour du joueur)
+		// Onde Solaire d'attaque (anneau doré / bleu-or si boosté)
 		if (atkT > 0.0f)
 		{
 			float p = 1.0f - (atkT / 0.28f);
-			float r = 0.20f + p * 0.95f;
+			float r = 0.20f + p * (solarBoost ? 1.25f : 0.95f);
 			C3D_Mtx rm;
 			Mtx_Copy(&rm, &camView);
 			Mtx_Translate(&rm, px, py + 0.11f, pz, true);
 			Mtx_Scale(&rm, r, 1.0f, r);
 			C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &rm);
-			C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, 1.0f, 0.85f, 0.25f, (1.0f - p) * 0.95f);
+			if (solarBoost) C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, 0.40f, 0.95f, 1.0f, (1.0f - p) * 0.95f);
+			else            C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, 1.0f, 0.85f, 0.25f, (1.0f - p) * 0.95f);
 			C3D_DrawArrays(GPU_TRIANGLES, OFF_RING, RING_VERTS);
+		}
+		// Flammes des 3 braseros allumés (Île des Ruines) + courants ascendants (Île Volcan)
+		for (int b = 0; b < 3; b++)
+		{
+			if (!brazierLit[b]) continue;
+			float bx = brazierPos[b][0], bz = brazierPos[b][1], by = islet_ground(bx, bz) + 0.26f;
+			float vx = camView.r[0].x * bx + camView.r[0].y * by + camView.r[0].z * bz + camView.r[0].w;
+			float vy2 = camView.r[1].x * bx + camView.r[1].y * by + camView.r[1].z * bz + camView.r[1].w;
+			float vz = camView.r[2].x * bx + camView.r[2].y * by + camView.r[2].z * bz + camView.r[2].w;
+			if (vz > -0.1f) continue;
+			float sc = 0.025f + 0.006f * sinf(waterT * 8.0f + b);
+			C3D_Mtx bm; Mtx_Identity(&bm); Mtx_Translate(&bm, vx, vy2, vz, true); Mtx_Scale(&bm, sc, sc, 1.0f);
+			C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &bm);
+			C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, 1.0f, 0.65f, 0.15f, 0.95f);
+			C3D_DrawArrays(GPU_TRIANGLES, OFF_SUN, SUN_VERTS);
+		}
+		for (int u = 0; u < 2; u++)
+		{
+			// Anneaux de vent qui montent dans chaque courant ascendant
+			for (int k = 0; k < 3; k++)
+			{
+				float h = fmodf(waterT * 0.9f + k * 0.65f + u * 0.3f, 1.95f);
+				float ux = updraftPos[u][0], uz = updraftPos[u][1], uy = islet_ground(ux, uz) + 0.10f + h;
+				C3D_Mtx um; Mtx_Copy(&um, &camView);
+				Mtx_Translate(&um, ux, uy, uz, true);
+				float r = 0.25f + 0.25f * (h / 1.95f);
+				Mtx_Scale(&um, r, 1.0f, r);
+				C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &um);
+				C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, 0.85f, 0.96f, 1.0f, (1.0f - h / 1.95f) * 0.55f);
+				C3D_DrawArrays(GPU_TRIANGLES, OFF_RING, RING_VERTS);
+			}
 		}
 		// Flash d'explosion des ennemis vaincus
 		for (int i = 0; i < NB_ENEMIES; i++)
@@ -2814,13 +2996,15 @@ int main()
 			const char* qhint = lhLit ? "PHARE RALLUME !" :
 			                    (crystalsGot >= NB_CRYSTALS ? "VA AU PHARE (NO)" :
 			                    (crystalsGot == 0 ? "PARLE AU GARDIEN" : "CHERCHE CRISTAUX"));
+			float bDist2 = (px - bossX) * (px - bossX) + (pz - bossZ) * (pz - bossZ);
+			int showBossHp = (bossAlive && bDist2 < 4.5f * 4.5f) ? bossHp : 0;
 			BottomState bst = {
 				px, pz, camYaw, boatX, boatZ,
 				inBoat, nearBoat, canLand, nearNpc, nearLh,
 				sunElev < 0.08f, paused, dayOnly, wideMode, firstPerson, iod > 0.0f,
 				inTitle, lhLit, dlgTimer > 0.0f, dlg1, dlg2, dlg3, qhint,
 				tod, sat, playTimer, bestTime,
-				crystalsGot, NB_CRYSTALS, playerHp, PLAYER_MAX_HP, gameWon,
+				crystalsGot, NB_CRYSTALS, playerHp, PLAYER_MAX_HP, showBossHp, bossMaxHp, gameWon,
 				curFps, curCpu, curGpu, curCmd,
 				cpos, cgot
 			};

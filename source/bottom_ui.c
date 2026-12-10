@@ -309,9 +309,18 @@ void bottomDraw(const BottomState* st)
 	snprintf(buf, sizeof(buf), "GPU %4.1f%% CMD %2.0f%%", st->gpu, st->cmd);
 	drawText(fb, 14, 112, buf, st->gpu > 95.0f ? 255 : 185, st->gpu > 95.0f ? 120 : 235, 140);
 
-	// Bandeau d'action contextuelle (PNJ / Phare / barque / débarquement / objectif)
+	// Bandeau d'action contextuelle (Boss / PNJ / Phare / barque / débarquement / objectif)
 	fillRect(fb, 14, 126, 116, 1, 45, 65, 95);
-	if (st->nearNpc)
+	if (st->bossHp > 0 && st->bossMaxHp > 0)
+	{
+		drawText(fb, 14, 130, "BOSS DU PHARE", 255, 110, 110);
+		fillRect(fb, 14, 140, 116, 8, 25, 12, 18);
+		int bw = 116 * st->bossHp / st->bossMaxHp;
+		if (bw > 0) fillRect(fb, 14, 140, bw, 8, 225, 45, 75);
+		drawBox(fb, 14, 140, 116, 8, 255, 130, 130);
+		drawText(fb, 14, 152, "R: FRAPPER  L: SAUT", 230, 200, 160);
+	}
+	else if (st->nearNpc)
 	{
 		fillRect(fb, 14, 132, 116, 18, 45, 110, 150);
 		drawText(fb, 18, 138, "L: PARLER GARDIEN", 255, 255, 255);

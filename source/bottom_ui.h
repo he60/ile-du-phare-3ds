@@ -14,6 +14,7 @@ typedef struct
 	const char* questHint;
 	float tod, sat, playTimer, bestTime;
 	int   crystalsGot, crystalsTotal, hp, maxHp;
+	int   bossHp, bossMaxHp;   // >0 quand le joueur combat le Boss du Phare
 	bool  gameWon;
 	int   fps;
 	float cpu, gpu, cmd;
