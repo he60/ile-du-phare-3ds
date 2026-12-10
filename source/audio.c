@@ -9,8 +9,8 @@
 #define TML_IMPLEMENTATION
 #include "tml.h"
 
-#define AUDIO_RATE    22050
-#define BUF_SAMPLES   1536
+#define AUDIO_RATE    16000
+#define BUF_SAMPLES   768
 #define NB_WBUF       3
 #define MAX_SFX       8
 
@@ -27,6 +27,9 @@ typedef struct
 } Sfx;
 
 static bool        audioOk = false;
+static volatile bool audioQuit = false;
+static Thread      audioThr = NULL;
+static LightLock   sfxLock;
 static s16*        audioBuf = NULL;
 static ndspWaveBuf wbuf[NB_WBUF];
 static Sfx         sfx[MAX_SFX];
@@ -37,11 +40,11 @@ static tml_message* midiHead[4] = { NULL, NULL, NULL, NULL };
 static tml_message* curMsg = NULL;
 static double       midiMsec = 0.0;
 
-static MusicTrack curTrack = TRACK_MAIN_ISLAND;
-static MusicTrack targetTrack = TRACK_MAIN_ISLAND;
-static float      trackGain = 1.0f;
-static int        curIslandId = 0;
-static float      waveVol = 0.07f;
+static MusicTrack          curTrack = TRACK_MAIN_ISLAND;
+static volatile MusicTrack targetTrack = TRACK_MAIN_ISLAND;
+static float               trackGain = 1.0f;
+static volatile int        curIslandId = 0;
+static volatile float      waveVol = 0.07f;
 
 static u32   noiseRng = 0x12345678u;
 static float lpL = 0.0f, lpR = 0.0f;
@@ -56,14 +59,16 @@ static float nrand(void)
 static void addSfx(SfxType type, float f0, float f1, float dur, float amp, float pan, float delay)
 {
 	if (!audioOk) return;
+	LightLock_Lock(&sfxLock);
 	for (int i = 0; i < MAX_SFX; i++)
 	{
 		if (sfx[i].type == SFX_NONE)
 		{
 			sfx[i] = (Sfx){ type, 0.0f, dur, f0, f1, amp, pan, delay, 0.0f };
-			return;
+			break;
 		}
 	}
+	LightLock_Unlock(&sfxLock);
 }
 
 void audioPlayJump(void)
@@ -183,18 +188,23 @@ static void fillBuffer(s16* out, int nsamples)
 	const float invRate = 1.0f / (float)AUDIO_RATE;
 	const float twoPi   = 6.2831853f;
 
+	// Copie thread-safe des paramètres volatils
+	MusicTrack tgt = targetTrack;
+	float wvol = waveVol;
+
+	LightLock_Lock(&sfxLock);
 	for (int i = 0; i < nsamples; i++)
 	{
 		seqT += invRate;
 
 		// Fondu croisé doux lors d'un changement de zone (île <-> barque <-> îlot <-> nuit)
-		if (curTrack != targetTrack)
+		if (curTrack != tgt)
 		{
 			trackGain -= invRate * 2.5f;
 			if (trackGain <= 0.0f)
 			{
 				trackGain = 0.0f;
-				resetMidiTrack(targetTrack);
+				resetMidiTrack(tgt);
 			}
 		}
 		else if (trackGain < 1.0f)
@@ -209,10 +219,10 @@ static void fillBuffer(s16* out, int nsamples)
 
 		// 2. Ressac de l'océan
 		float swell = 0.55f + 0.45f * sinf(seqT * 0.85f);
-		float alpha = 0.04f + 0.06f * swell;
+		float alpha = 0.05f + 0.07f * swell;
 		lpL += alpha * (nrand() - lpL);
 		lpR += alpha * (nrand() - lpR);
-		float wv = waveVol * swell;
+		float wv = wvol * swell;
 		L += lpL * wv;
 		R += lpR * wv;
 
@@ -247,6 +257,7 @@ static void fillBuffer(s16* out, int nsamples)
 		out[i * 2 + 0] = (s16)(L * 30000.0f);
 		out[i * 2 + 1] = (s16)(R * 30000.0f);
 	}
+	LightLock_Unlock(&sfxLock);
 	DSP_FlushDataCache(out, (u32)(nsamples * 4));
 }
 
@@ -261,11 +272,33 @@ static tml_message* loadMidi(const char* name)
 	return tml_load_filename(path);
 }
 
+static void audioThreadFunc(void* arg)
+{
+	(void)arg;
+	while (!audioQuit)
+	{
+		bool filled = false;
+		for (int b = 0; b < NB_WBUF; b++)
+		{
+			if (wbuf[b].status == NDSP_WBUF_DONE || wbuf[b].status == NDSP_WBUF_FREE)
+			{
+				fillBuffer((s16*)wbuf[b].data_vaddr, BUF_SAMPLES);
+				ndspChnWaveBufAdd(0, &wbuf[b]);
+				filled = true;
+			}
+		}
+		if (!filled) svcSleepThread(5 * 1000 * 1000ULL); // 5 ms
+	}
+}
+
 void audioInit(void)
 {
 	if (R_FAILED(ndspInit())) { audioOk = false; return; }
 	audioBuf = (s16*)linearAlloc(BUF_SAMPLES * 2 * sizeof(s16) * NB_WBUF);
 	if (!audioBuf) { ndspExit(); audioOk = false; return; }
+
+	LightLock_Init(&sfxLock);
+	APT_SetAppCpuTimeLimit(30); // débloque jusqu'à 30% du Core 1 (SysCore) pour l'audio
 
 	// Chargement de la SoundFont GM (SD en priorité, sinon romfs packé dans le .3dsx)
 	g_tsf = tsf_load_filename("sdmc:/3ds/music/soundfont.sf2");
@@ -273,7 +306,7 @@ void audioInit(void)
 	if (g_tsf)
 	{
 		tsf_set_output(g_tsf, TSF_STEREO_INTERLEAVED, AUDIO_RATE, -2.0f);
-		tsf_set_max_voices(g_tsf, 24);
+		tsf_set_max_voices(g_tsf, 14);
 		tsf_channel_set_bank(g_tsf, 9, 128);
 	}
 
@@ -284,6 +317,7 @@ void audioInit(void)
 	resetMidiTrack(TRACK_MAIN_ISLAND);
 
 	audioOk = true;
+	audioQuit = false;
 	memset(sfx, 0, sizeof(sfx));
 	ndspSetOutputMode(NDSP_OUTPUT_STEREO);
 	ndspChnReset(0);
@@ -302,6 +336,11 @@ void audioInit(void)
 		fillBuffer((s16*)wbuf[b].data_vaddr, BUF_SAMPLES);
 		ndspChnWaveBufAdd(0, &wbuf[b]);
 	}
+
+	// Lance le mixage MIDI sur le Core 1 (zéro blocage sur le rendu 60 FPS du Core 0)
+	audioThr = threadCreate(audioThreadFunc, NULL, 32 * 1024, 0x30, 1, false);
+	if (!audioThr)
+		audioThr = threadCreate(audioThreadFunc, NULL, 32 * 1024, 0x30, -2, false);
 }
 
 void audioUpdate(MusicTrack track, int islandId, bool inBoat, float boatSpd)
@@ -310,19 +349,17 @@ void audioUpdate(MusicTrack track, int islandId, bool inBoat, float boatSpd)
 	targetTrack = track;
 	curIslandId = islandId;
 	waveVol = inBoat ? (0.12f + 0.03f * boatSpd) : 0.06f;
-
-	for (int b = 0; b < NB_WBUF; b++)
-	{
-		if (wbuf[b].status == NDSP_WBUF_DONE || wbuf[b].status == NDSP_WBUF_FREE)
-		{
-			fillBuffer((s16*)wbuf[b].data_vaddr, BUF_SAMPLES);
-			ndspChnWaveBufAdd(0, &wbuf[b]);
-		}
-	}
 }
 
 void audioExit(void)
 {
+	if (audioThr)
+	{
+		audioQuit = true;
+		threadJoin(audioThr, U64_MAX);
+		threadFree(audioThr);
+		audioThr = NULL;
+	}
 	if (audioOk)
 	{
 		ndspChnReset(0);
