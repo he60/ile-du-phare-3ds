@@ -46,10 +46,16 @@ static float frand(void)
 	return (rng_state >> 8) / 16777216.0f;
 }
 
+static void set_uv_tile(vertex* v, int col, float lu, float lv)
+{
+	int cx = col & 3, cy = col >> 2;
+	v->texcoord[0] = (cx + 0.04f + 0.92f * lu) * 0.25f;
+	v->texcoord[1] = (cy + 0.04f + 0.92f * lv) * 0.25f;
+}
+
 static void set_uv(vertex* v, int col)
 {
-	v->texcoord[0] = (col + 0.5f) / 16.0f;
-	v->texcoord[1] = 0.5f;
+	set_uv_tile(v, col, 0.5f, 0.5f);
 }
 
 // Garantit que le triangle (t[0], t[1], t[2]) est orienté CCW par rapport à sa normale (pour le backface culling)
@@ -78,10 +84,11 @@ static void flat_tri(vertex* o, const float* p0, const float* p1, const float* p
 		const float* sw = p1; p1 = p2; p2 = sw;
 	}
 	const float* P[3] = { p0, p1, p2 };
+	static const float tuv[3][2] = { {0.0f, 0.0f}, {1.0f, 0.0f}, {0.5f, 1.0f} };
 	for (int q = 0; q < 3; q++)
 	{
 		o[q].position[0] = P[q][0]; o[q].position[1] = P[q][1]; o[q].position[2] = P[q][2];
-		set_uv(&o[q], col);
+		set_uv_tile(&o[q], col, tuv[q][0], tuv[q][1]);
 		o[q].normal[0] = n[0]; o[q].normal[1] = n[1]; o[q].normal[2] = n[2];
 		o[q].sway[0] = 0; o[q].sway[1] = 0;
 	}
@@ -185,7 +192,8 @@ static void top_tri(int* n, int i0, int k0, int i1, int k1, int i2, int k2)
 	float ny = (t[0].normal[1] + t[1].normal[1] + t[2].normal[1]) / 3.0f;
 	int col = ny < 0.90f ? C_ROCK : (y < 0.09f ? C_SAND : (y > 0.30f ? C_GRASS2 : C_GRASS));
 	ensure_ccw(t);
-	for (int q = 0; q < 3; q++) { set_uv(&t[q], col); ile[(*n)++] = t[q]; }
+	static const float tuv[3][2] = { {0.0f, 0.0f}, {1.0f, 0.0f}, {0.5f, 1.0f} };
+	for (int q = 0; q < 3; q++) { set_uv_tile(&t[q], col, tuv[q][0], tuv[q][1]); ile[(*n)++] = t[q]; }
 }
 
 static void shelf_pos(int i, float* p)
@@ -255,13 +263,13 @@ static int add_trunk(vertex* o, int n, const TreeInst* T)
 		float a0 = i * M_PI / 2.0f, a1 = (i + 1) * M_PI / 2.0f, am = (a0 + a1) * 0.5f;
 		float nx = cosf(am), nz = sinf(am);
 		float x0 = cosf(a0) * r, z0 = sinf(a0) * r, x1 = cosf(a1) * r, z1 = sinf(a1) * r;
-		tv(&o[n], T, x0, 0, z0, nx, 0, nz, C_TRUNK);
-		tv(&o[n+1], T, x1, 0, z1, nx, 0, nz, C_TRUNK);
-		tv(&o[n+2], T, x1, h, z1, nx, 0, nz, C_TRUNK);
+		tv(&o[n], T, x0, 0, z0, nx, 0, nz, C_TRUNK);   set_uv_tile(&o[n],   C_TRUNK, 0.0f, 0.0f);
+		tv(&o[n+1], T, x1, 0, z1, nx, 0, nz, C_TRUNK); set_uv_tile(&o[n+1], C_TRUNK, 1.0f, 0.0f);
+		tv(&o[n+2], T, x1, h, z1, nx, 0, nz, C_TRUNK); set_uv_tile(&o[n+2], C_TRUNK, 1.0f, 1.0f);
 		ensure_ccw(&o[n]); n += 3;
-		tv(&o[n], T, x0, 0, z0, nx, 0, nz, C_TRUNK);
-		tv(&o[n+1], T, x1, h, z1, nx, 0, nz, C_TRUNK);
-		tv(&o[n+2], T, x0, h, z0, nx, 0, nz, C_TRUNK);
+		tv(&o[n], T, x0, 0, z0, nx, 0, nz, C_TRUNK);   set_uv_tile(&o[n],   C_TRUNK, 0.0f, 0.0f);
+		tv(&o[n+1], T, x1, h, z1, nx, 0, nz, C_TRUNK); set_uv_tile(&o[n+1], C_TRUNK, 1.0f, 1.0f);
+		tv(&o[n+2], T, x0, h, z0, nx, 0, nz, C_TRUNK); set_uv_tile(&o[n+2], C_TRUNK, 0.0f, 1.0f);
 		ensure_ccw(&o[n]); n += 3;
 	}
 	return n;
@@ -274,9 +282,9 @@ static int add_cone(vertex* o, int n, const TreeInst* T, float r, float y0, floa
 	{
 		float a0 = i * 2.0f * M_PI / TREE_SIDES, a1 = (i + 1) * 2.0f * M_PI / TREE_SIDES, am = (a0 + a1) * 0.5f;
 		float nx = cosf(am) * H / len, ny = r / len, nz = sinf(am) * H / len;
-		tv(&o[n], T, cosf(a0) * r, y0, sinf(a0) * r, nx, ny, nz, T->fol);
-		tv(&o[n+1], T, cosf(a1) * r, y0, sinf(a1) * r, nx, ny, nz, T->fol);
-		tv(&o[n+2], T, 0.0f,         y1, 0.0f,         nx, ny, nz, T->fol);
+		tv(&o[n], T, cosf(a0) * r, y0, sinf(a0) * r, nx, ny, nz, T->fol);   set_uv_tile(&o[n],   T->fol, 0.0f, 0.0f);
+		tv(&o[n+1], T, cosf(a1) * r, y0, sinf(a1) * r, nx, ny, nz, T->fol); set_uv_tile(&o[n+1], T->fol, 1.0f, 0.0f);
+		tv(&o[n+2], T, 0.0f,         y1, 0.0f,         nx, ny, nz, T->fol); set_uv_tile(&o[n+2], T->fol, 0.5f, 1.0f);
 		ensure_ccw(&o[n]); n += 3;
 	}
 	return n;
@@ -361,9 +369,10 @@ static void build_player(void)
 	flat_tri(&player[n_player], tip, b3, b0, C_SKIN, ctr); n_player += 3;
 }
 
-// ======================= TEXTURE PALETTE =======================
+// ======================= ATLAS DE TEXTURES 256x256 EN VRAM =======================
 static C3D_Tex pal_tex;
 static u8 morton8[64];
+static u32* tex_staging = NULL;
 
 static void initMorton(void)
 {
@@ -377,32 +386,127 @@ static void initMorton(void)
 		}
 }
 
-// 16x8 : chaque colonne est une couleur (les lignes sont identiques)
+// Tuile un buffer linéaire (0xRRGGBBAA) au format PICA200 et l'uploade en VRAM via linear RAM
+static void uploadLinearTex(C3D_Tex* tex, const u32* lin, int w, int h)
+{
+	if (!tex_staging) tex_staging = (u32*)linearAlloc(256 * 256 * 4);
+	int tw = w >> 3;
+	for (int y = 0; y < h; y++)
+	{
+		int ty = (y >> 3) * tw, ly = (y & 7) << 3;
+		for (int x = 0; x < w; x++)
+			tex_staging[(ty + (x >> 3)) * 64 + morton8[ly + (x & 7)]] = lin[y * w + x];
+	}
+	GSPGPU_FlushDataCache(tex_staging, (size_t)w * h * 4);
+	C3D_TexUpload(tex, tex_staging);
+}
+
+// Bruit déterministe rapide pour générer des textures riches (herbe, sable, roche, bois, feuillage)
+static float hash2f(int x, int y, int seed)
+{
+	u32 h = (u32)(x * 374761393 + y * 668265263 + seed * 1442695041);
+	h = (h ^ (h >> 13)) * 1274126177u;
+	return ((h ^ (h >> 16)) & 0xFFFF) / 65535.0f;
+}
+
+static float vnoise(float x, float y, int period, int seed)
+{
+	int ix = (int)floorf(x), iy = (int)floorf(y);
+	float fx = x - ix, fy = y - iy;
+	fx = fx * fx * (3.0f - 2.0f * fx);
+	fy = fy * fy * (3.0f - 2.0f * fy);
+	int x0 = (ix % period + period) % period, x1 = (x0 + 1) % period;
+	int y0 = (iy % period + period) % period, y1 = (y0 + 1) % period;
+	float a = hash2f(x0, y0, seed), b = hash2f(x1, y0, seed);
+	float c = hash2f(x0, y1, seed), d = hash2f(x1, y1, seed);
+	return (a + (b - a) * fx) * (1.0f - fy) + (c + (d - c) * fx) * fy;
+}
+
 static void fillPalTexture(C3D_Tex* tex);
 
 static bool makeTexture(C3D_Tex* tex)
 {
-	if (!C3D_TexInit(tex, 16, 8, GPU_RGBA8))
+	if (!C3D_TexInitVRAM(tex, 256, 256, GPU_RGBA8))
 		return false;
 	fillPalTexture(tex);
 	return true;
 }
 
+// Génère l'atlas 256x256 (grille 4x4 de 16 tuiles 64x64 détaillées)
 static void fillPalTexture(C3D_Tex* tex)
 {
 	static const u32 pal[16] = {
 		0x5AA83CFF, 0x4E9A36FF, 0x2E7A3AFF, 0x3E9A48FF, 0x6B5A4AFF, 0x5B4030FF, 0xE0CC8AFF, 0xF0C8A0FF,
 		0xC84030FF, 0xEEEEEEFF, 0x3050A0FF, 0x103860FF, 0x8A7E72FF, 0xF8D840FF, 0xF07098FF, 0xF8F8FFFF };
-	u32* px = (u32*)tex->data;
-	for (int y = 0; y < 8; y++)
-		for (int x = 0; x < 16; x++)
+	static u32 buf[256 * 256];
+
+	for (int tile = 0; tile < 16; tile++)
+	{
+		int tx = (tile & 3) * 64, ty = (tile >> 2) * 64;
+		float br = ((pal[tile] >> 24) & 255) / 255.0f;
+		float bg = ((pal[tile] >> 16) & 255) / 255.0f;
+		float bb = ((pal[tile] >>  8) & 255) / 255.0f;
+
+		for (int ly = 0; ly < 64; ly++)
 		{
-			float c[3] = { ((pal[x] >> 24) & 255) / 255.0f, ((pal[x] >> 16) & 255) / 255.0f, ((pal[x] >> 8) & 255) / 255.0f };
-			sat3(c, sat);
-			px[(x / 8) * 64 + morton8[(y & 7) * 8 + (x & 7)]] =
-				((u32)(c[0] * 255) << 24) | ((u32)(c[1] * 255) << 16) | ((u32)(c[2] * 255) << 8) | 0xFF;
+			for (int lx = 0; lx < 64; lx++)
+			{
+				float n1 = vnoise(lx * 0.125f, ly * 0.125f, 8, tile + 1);
+				float n2 = vnoise(lx * 0.25f,  ly * 0.25f, 16, tile + 31);
+				float g  = hash2f(lx, ly, tile + 77);
+				float shade = 1.0f;
+
+				if (tile == C_GRASS || tile == C_GRASS2)
+				{
+					// Herbe : taches naturelles + fins brins verticaux
+					float blade = vnoise(lx * 0.50f, ly * 0.15f, 32, tile + 9);
+					shade = 0.78f + 0.22f * n1 + 0.18f * blade + 0.06f * (g - 0.5f);
+				}
+				else if (tile == C_FOL_D || tile == C_FOL_L)
+				{
+					// Feuillage de sapin : grappes d'aiguilles + ombrage vers le bas
+					float needles = vnoise(lx * 0.40f, ly * 0.40f, 24, tile + 5);
+					shade = 0.72f + 0.30f * needles + 0.14f * (ly / 63.0f) + 0.08f * (g - 0.5f);
+				}
+				else if (tile == C_ROCK || tile == C_ROCK2)
+				{
+					// Roche stratifiée : veines horizontales + fissures + grain minéral
+					float strata = 0.5f + 0.5f * sinf(ly * 0.32f + n1 * 4.5f);
+					float crack  = (n2 < 0.22f) ? 0.72f : 1.0f;
+					shade = (0.76f + 0.26f * strata + 0.10f * (g - 0.5f)) * crack;
+				}
+				else if (tile == C_TRUNK)
+				{
+					// Écorce / bois de la barque : fibres verticales + rainures
+					float grain = vnoise(lx * 0.45f, ly * 0.08f, 24, 17);
+					float seam  = ((lx % 16) == 0) ? 0.76f : 1.0f;
+					shade = (0.74f + 0.32f * grain + 0.08f * (g - 0.5f)) * seam;
+				}
+				else if (tile == C_SAND)
+				{
+					// Sable fin avec rides de vent douces et grains brillants
+					float ripple = 0.5f + 0.5f * sinf(ly * 0.42f + n1 * 3.0f);
+					shade = 0.88f + 0.12f * ripple + 0.09f * (g - 0.5f);
+				}
+				else if (tile == C_RED || tile == C_WHITE)
+				{
+					// Pierre peinte / toile (phare et voile) : léger relief brique/tissu
+					float weave = 0.5f + 0.5f * sinf(lx * 0.5f) * sinf(ly * 0.5f);
+					shade = 0.90f + 0.10f * n1 + 0.05f * weave;
+				}
+				else
+				{
+					shade = 0.92f + 0.12f * n1 + 0.04f * (g - 0.5f);
+				}
+
+				float c[3] = { clamp01(br * shade), clamp01(bg * shade), clamp01(bb * shade) };
+				sat3(c, sat);
+				buf[(ty + ly) * 256 + (tx + lx)] =
+					((u32)(c[0] * 255) << 24) | ((u32)(c[1] * 255) << 16) | ((u32)(c[2] * 255) << 8) | 0xFF;
+			}
 		}
-	GSPGPU_FlushDataCache(tex->data, tex->size);
+	}
+	uploadLinearTex(tex, buf, 256, 256);
 }
 
 // ======================= CIEL : palette selon l'heure =======================
@@ -559,23 +663,6 @@ static void build_sky(void)
 			v->normal[0] = 0; v->normal[1] = 0; v->normal[2] = 1;
 		}
 	}
-}
-
-static u32* tex_staging = NULL;
-
-// Tuile un buffer linéaire (0xRRGGBBAA) au format PICA200 et l'uploade en VRAM via linear RAM
-static void uploadLinearTex(C3D_Tex* tex, const u32* lin, int w, int h)
-{
-	if (!tex_staging) tex_staging = (u32*)linearAlloc(128 * 128 * 4);
-	int tw = w >> 3;
-	for (int y = 0; y < h; y++)
-	{
-		int ty = (y >> 3) * tw, ly = (y & 7) << 3;
-		for (int x = 0; x < w; x++)
-			tex_staging[(ty + (x >> 3)) * 64 + morton8[ly + (x & 7)]] = lin[y * w + x];
-	}
-	GSPGPU_FlushDataCache(tex_staging, (size_t)w * h * 4);
-	C3D_TexUpload(tex, tex_staging);
 }
 
 // Texture 128x128 en VRAM : soleil rond éblouissant + halo exponentiel + rayons (starburst)
@@ -1717,7 +1804,7 @@ static void sceneInit(void)
 	BufInfo_Add(bufInfo, vbo, sizeof(vertex), 4, 0x3210);
 
 	if (!makeTexture(&pal_tex)) svcBreak(USERBREAK_PANIC);
-	C3D_TexSetFilter(&pal_tex, GPU_NEAREST, GPU_NEAREST);
+	C3D_TexSetFilter(&pal_tex, GPU_LINEAR, GPU_LINEAR);
 	C3D_TexBind(0, &pal_tex);
 
 	sample_sky(tod);
