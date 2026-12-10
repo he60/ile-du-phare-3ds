@@ -4,7 +4,8 @@
 #include <string.h>
 
 #define AUDIO_RATE    22050
-#define BUF_SAMPLES   1024
+#define BUF_SAMPLES   1536
+#define NB_WBUF       3
 #define MAX_SFX       8
 
 typedef enum { SFX_NONE, SFX_TONE, SFX_NOISE } SfxType;
@@ -21,8 +22,7 @@ typedef struct
 
 static bool        audioOk = false;
 static s16*        audioBuf = NULL;
-static ndspWaveBuf wbuf[2];
-static int         nextBuf = 0;
+static ndspWaveBuf wbuf[NB_WBUF];
 static Sfx         sfx[MAX_SFX];
 
 // État du séquenceur musical
@@ -317,7 +317,7 @@ static void fillBuffer(s16* out, int nsamples)
 void audioInit(void)
 {
 	if (R_FAILED(ndspInit())) { audioOk = false; return; }
-	audioBuf = (s16*)linearAlloc(BUF_SAMPLES * 2 * sizeof(s16) * 2);
+	audioBuf = (s16*)linearAlloc(BUF_SAMPLES * 2 * sizeof(s16) * NB_WBUF);
 	if (!audioBuf) { ndspExit(); audioOk = false; return; }
 
 	audioOk = true;
@@ -335,14 +335,13 @@ void audioInit(void)
 	stepIdx = 1;
 
 	memset(wbuf, 0, sizeof(wbuf));
-	for (int b = 0; b < 2; b++)
+	for (int b = 0; b < NB_WBUF; b++)
 	{
 		wbuf[b].data_vaddr = &audioBuf[b * BUF_SAMPLES * 2];
 		wbuf[b].nsamples   = BUF_SAMPLES;
 		fillBuffer((s16*)wbuf[b].data_vaddr, BUF_SAMPLES);
 		ndspChnWaveBufAdd(0, &wbuf[b]);
 	}
-	nextBuf = 0;
 }
 
 void audioUpdate(MusicTrack track, int islandId, bool inBoat, float boatSpd)
@@ -352,11 +351,14 @@ void audioUpdate(MusicTrack track, int islandId, bool inBoat, float boatSpd)
 	curIslandId = islandId;
 	waveVol = inBoat ? (0.13f + 0.035f * boatSpd) : 0.07f;
 
-	if (wbuf[nextBuf].status == NDSP_WBUF_DONE)
+	// Ré-enfile tous les buffers terminés ou libres (récupère automatiquement après switch Wide / menu HOME / veille)
+	for (int b = 0; b < NB_WBUF; b++)
 	{
-		fillBuffer((s16*)wbuf[nextBuf].data_vaddr, BUF_SAMPLES);
-		ndspChnWaveBufAdd(0, &wbuf[nextBuf]);
-		nextBuf ^= 1;
+		if (wbuf[b].status == NDSP_WBUF_DONE || wbuf[b].status == NDSP_WBUF_FREE)
+		{
+			fillBuffer((s16*)wbuf[b].data_vaddr, BUF_SAMPLES);
+			ndspChnWaveBufAdd(0, &wbuf[b]);
+		}
 	}
 }
 
