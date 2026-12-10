@@ -458,8 +458,8 @@ static bool makeSkyTexture(C3D_Tex* tex)
 }
 
 // ---------- Dôme de ciel, soleil / lune, étoiles ----------
-#define DOME_SEG   24
-#define DOME_RINGS 10
+#define DOME_SEG   16
+#define DOME_RINGS 8
 #define DOME_VERTS (DOME_SEG * DOME_RINGS * 6)
 #define DOME_R     100.0f
 #define SUN_VERTS  6
@@ -552,10 +552,10 @@ static void uploadLinearTex(C3D_Tex* tex, const u32* lin, int w, int h, bool mip
 	if (mipmap) C3D_TexGenerateMipmap(tex, GPU_TEXFACE_2D);
 }
 
-// Texture 128x128 : soleil rond éblouissant + halo exponentiel + rayons (starburst), zéro bord carré
+// Texture 128x128 en VRAM : soleil rond éblouissant + halo exponentiel + rayons (starburst)
 static bool makeSunTexture(C3D_Tex* tex)
 {
-	if (!C3D_TexInit(tex, 128, 128, GPU_RGBA8))
+	if (!C3D_TexInitVRAM(tex, 128, 128, GPU_RGBA8))
 		return false;
 	static u32 buf[128 * 128];
 	for (int y = 0; y < 128; y++)
@@ -580,10 +580,10 @@ static bool makeSunTexture(C3D_Tex* tex)
 	return true;
 }
 
-// Texture 64x64 : disque radial très doux sans bord carré (ombres, lune, étoiles, écume, grand halo)
+// Texture 64x64 en VRAM : disque radial très doux sans bord carré (ombres, lune, étoiles, écume, grand halo)
 static bool makeGlowTexture(C3D_Tex* tex)
 {
-	if (!C3D_TexInit(tex, 64, 64, GPU_RGBA8))
+	if (!C3D_TexInitVRAM(tex, 64, 64, GPU_RGBA8))
 		return false;
 	static u32 buf[64 * 64];
 	for (int y = 0; y < 64; y++)
@@ -601,10 +601,10 @@ static bool makeGlowTexture(C3D_Tex* tex)
 
 // ======================= MER, FOND MARIN ET ÉCUME =======================
 #define SEA_R         95.0f
-#define SEA_SEG       48
-#define SEA_RINGS     22
+#define SEA_SEG       32
+#define SEA_RINGS     14
 #define SEA_VERTS     (SEA_SEG * SEA_RINGS * 6)
-#define SEABED_SEG    32
+#define SEABED_SEG    24
 #define SEABED_VERTS  (SEABED_SEG * 3)
 #define FOAM_VERTS    (ILE_SEGMENTS * 6)
 
@@ -624,10 +624,11 @@ static float water_h(float u, float v)
 	     + 0.07f * cosf(6.0f * u + 5.0f * v + 0.4f);
 }
 
-// Normal map 128x128 sans couture avec mipmaps matériels (zéro quadrillage / zéro aliasing)
+// Normal map 128x128 en VRAM avec mipmaps matériels (rapide sur vraie 3DS)
 static bool makeWaterNormalTexture(C3D_Tex* tex)
 {
-	if (!C3D_TexInitMipmap(tex, 128, 128, GPU_RGBA8))
+	C3D_TexInitParams p = { 128, 128, (u8)C3D_TexCalcMaxLevel(128, 128), GPU_RGBA8, GPU_TEX_2D, true };
+	if (!C3D_TexInitWithParams(tex, NULL, p))
 		return false;
 	static u32 buf[128 * 128];
 	const float step = 2.0f * M_PI / 128.0f;
@@ -687,7 +688,8 @@ static void fillWaterTexture(C3D_Tex* tex)
 
 static bool makeWaterTexture(C3D_Tex* tex)
 {
-	if (!C3D_TexInitMipmap(tex, 64, 64, GPU_RGBA8))
+	C3D_TexInitParams p = { 64, 64, (u8)C3D_TexCalcMaxLevel(64, 64), GPU_RGBA8, GPU_TEX_2D, true };
+	if (!C3D_TexInitWithParams(tex, NULL, p))
 		return false;
 	fillWaterTexture(tex);
 	return true;
@@ -714,15 +716,15 @@ static void sea_vertex(vertex* v, int i, int k)
 
 static void build_sea(void)
 {
-	// 1. Fond marin opaque (évite de voir le ciel sous l'eau semi-transparente)
+	// 1. Disque plat à WATER_Y (masque stencil léger : 24 triangles au lieu de toute la grille d'eau)
 	int n = 0;
 	for (int i = 0; i < SEABED_SEG; i++)
 	{
 		float a0 = i * 2.0f * M_PI / SEABED_SEG, a1 = (i + 1) * 2.0f * M_PI / SEABED_SEG;
 		float p[3][3] = {
-			{ 0.0f, SEABED_Y, 0.0f },
-			{ cosf(a0) * SEA_R, SEABED_Y, sinf(a0) * SEA_R },
-			{ cosf(a1) * SEA_R, SEABED_Y, sinf(a1) * SEA_R },
+			{ 0.0f, WATER_Y, 0.0f },
+			{ cosf(a0) * SEA_R, WATER_Y, sinf(a0) * SEA_R },
+			{ cosf(a1) * SEA_R, WATER_Y, sinf(a1) * SEA_R },
 		};
 		for (int q = 0; q < 3; q++)
 		{
@@ -1402,8 +1404,13 @@ static void drawSky(const C3D_Mtx* rot)
 	}
 }
 
-static void sceneRender(void)
+static void sceneRender(float iod)
 {
+	if (iod != 0.0f)
+		Mtx_PerspStereoTilt(&projection, C3D_AngleFromDegrees(80.0f), C3D_AspectRatioTop, 0.1f, 200.0f, iod, CAM_DIST, false);
+	else
+		Mtx_PerspTilt(&projection, C3D_AngleFromDegrees(80.0f), C3D_AspectRatioTop, 0.1f, 200.0f, false);
+
 	C3D_BindProgram(&program);
 	setSimpleTexEnv();
 	C3D_StencilTest(false, GPU_ALWAYS, 0, 0xFF, 0x00);
@@ -1482,13 +1489,13 @@ static void sceneRender(void)
 		C3D_DrawArrays(GPU_TRIANGLES, OFF_PLAYER, n_player);
 	}
 
-	// 3. --- Marquage Stencil (=1) des pixels de mer visibles (sans écrire couleur ni depth) ---
+	// 3. --- Marquage Stencil (=1) avec un simple disque de 24 triangles (ultra léger GPU) ---
 	C3D_DepthTest(true, GPU_GREATER, (GPU_WRITEMASK)0);
 	C3D_StencilTest(true, GPU_ALWAYS, 1, 0xFF, 0xFF);
 	C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_REPLACE);
 	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &camView);
 	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_swayAmp, 0.0f, 0.0f, 0.0f, 0.0f);
-	C3D_DrawArrays(GPU_TRIANGLES, OFF_SEA, SEA_VERTS);
+	C3D_DrawArrays(GPU_TRIANGLES, OFF_SEABED, SEABED_VERTS);
 
 	// 4. --- Réflexion planaire (miroir par rapport à y = WATER_Y) uniquement où stencil == 1 ---
 	C3D_StencilTest(true, GPU_EQUAL, 1, 0xFF, 0x00);
@@ -1519,11 +1526,10 @@ static void sceneRender(void)
 	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_lightClr,     cur[12], cur[13], cur[14], 1.0f);
 	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr,       amb[0], amb[1], amb[2], 1.0f);
 
-	// Île émergée + îlots + nuages + arbres + décor + joueur réfléchis dans l'océan
+	// Île émergée + îlots + nuages + arbres + joueur réfléchis dans l'océan (sans les micro-fleurs)
 	C3D_DrawArrays(GPU_TRIANGLES, OFF_ILE, ILE_TOP_VERTS);
 	C3D_DrawArrays(GPU_TRIANGLES, OFF_ISLETS, n_islets);
 	C3D_DrawArrays(GPU_TRIANGLES, OFF_TREES, n_trees * TREE_VERTS);
-	C3D_DrawArrays(GPU_TRIANGLES, OFF_PROPS, n_props);
 	{
 		C3D_Mtx cm;
 		Mtx_Copy(&cm, &reflRot);
@@ -1654,10 +1660,14 @@ int main()
 {
 	osSetSpeedupEnable(true);   // New 3DS : CPU 804 MHz + cache L2 (sans effet sur Old 3DS)
 	gfxInitDefault();
+	gfxSet3D(true);
 	C3D_Init(C3D_DEFAULT_CMDBUF_SIZE);
 
-	C3D_RenderTarget* target = C3D_RenderTargetCreate(240, 400, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
-	C3D_RenderTargetSetOutput(target, GFX_TOP, GFX_LEFT, DISPLAY_TRANSFER_FLAGS);
+	bool wideMode = false;
+	C3D_RenderTarget* targetLeft  = C3D_RenderTargetCreate(240, 400, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
+	C3D_RenderTarget* targetRight = C3D_RenderTargetCreate(240, 400, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
+	C3D_RenderTargetSetOutput(targetLeft,  GFX_TOP, GFX_LEFT,  DISPLAY_TRANSFER_FLAGS);
+	C3D_RenderTargetSetOutput(targetRight, GFX_TOP, GFX_RIGHT, DISPLAY_TRANSFER_FLAGS);
 
 	sceneInit();
 	C3D_CullFace(GPU_CULL_NONE);
@@ -1676,6 +1686,31 @@ int main()
 		u32 kDown = hidKeysDown(), kHeld = hidKeysHeld();
 		if (kDown & KEY_START) break;
 		if (kDown & KEY_A) paused = !paused;
+
+		// Bouton X : bascule entre 3D stéréoscopique et mode Wide 800x240 (2D haute netteté)
+		if (kDown & KEY_X)
+		{
+			wideMode = !wideMode;
+			C3D_RenderTargetDelete(targetLeft);
+			if (targetRight) { C3D_RenderTargetDelete(targetRight); targetRight = NULL; }
+			if (wideMode)
+			{
+				gfxSet3D(false);
+				gfxSetWide(true);
+				targetLeft = C3D_RenderTargetCreate(240, 800, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
+				C3D_RenderTargetSetOutput(targetLeft, GFX_TOP, GFX_LEFT, DISPLAY_TRANSFER_FLAGS);
+			}
+			else
+			{
+				gfxSetWide(false);
+				gfxSet3D(true);
+				targetLeft  = C3D_RenderTargetCreate(240, 400, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
+				targetRight = C3D_RenderTargetCreate(240, 400, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
+				C3D_RenderTargetSetOutput(targetLeft,  GFX_TOP, GFX_LEFT,  DISPLAY_TRANSFER_FLAGS);
+				C3D_RenderTargetSetOutput(targetRight, GFX_TOP, GFX_RIGHT, DISPLAY_TRANSFER_FLAGS);
+			}
+		}
+
 		bool satDirty = false;
 		if (kHeld & (KEY_DUP | KEY_DDOWN))
 		{
@@ -1692,14 +1727,25 @@ int main()
 		if (fabsf(iy) < 0.12f) iy = 0;
 		float camTurn = ((kHeld & KEY_R) ? 1.6f : 0.0f) - ((kHeld & KEY_L) ? 1.6f : 0.0f);
 
+		float slider = wideMode ? 0.0f : osGet3DSliderState();
+		float iod = slider * 0.14f;
+
 		C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
 			// Après FrameBegin : le GPU a fini la frame précédente, on peut réécrire textures et vertices dynamiques
 			if (satDirty) { fillPalTexture(&pal_tex); fillWaterTexture(&water_tex); }
 			sceneUpdate(speed);
 			gameUpdate(ix, iy, camTurn, (kHeld & KEY_B) != 0);
-			C3D_RenderTargetClear(target, C3D_CLEAR_ALL, clearColor, 0);
-			C3D_FrameDrawOn(target);
-			sceneRender();
+
+			C3D_RenderTargetClear(targetLeft, C3D_CLEAR_ALL, clearColor, 0);
+			C3D_FrameDrawOn(targetLeft);
+			sceneRender(-iod);
+
+			if (!wideMode && iod > 0.0f && targetRight)
+			{
+				C3D_RenderTargetClear(targetRight, C3D_CLEAR_ALL, clearColor, 0);
+				C3D_FrameDrawOn(targetRight);
+				sceneRender(iod);
+			}
 		C3D_FrameEnd(0);
 
 		if (now - lastPrint >= 1000)
@@ -1710,14 +1756,17 @@ int main()
 			printf("\x1b[3;1HGPU:    %6.2f%%\x1b[K", C3D_GetDrawingTime() * 6.0f);
 			printf("\x1b[4;1HCmdBuf: %6.2f%%\x1b[K", C3D_GetCmdBufUsage() * 100.0f);
 			printf("\x1b[6;1HHeure:  %02d:%02d%s\x1b[K", (int)(tod * 24.0f), (int)(tod * 1440.0f) % 60, paused ? " (pause)" : "");
-			printf("\x1b[8;1HPad: marcher   B: courir   L/R: camera");
-			printf("\x1b[9;1HA: pause heure   Gauche/Droite: x10");
-			printf("\x1b[10;1HHaut/Bas: saturation (%.2f)\x1b[K", sat);
-			printf("\x1b[11;1HSTART: quitter");
+			printf("\x1b[7;1HMode:   %s\x1b[K", wideMode ? "WIDE 800x240" : (iod > 0.0f ? "3D Stereo" : "2D 400x240"));
+			printf("\x1b[9;1HPad: marcher   B: courir   L/R: camera");
+			printf("\x1b[10;1HA: pause heure   Gauche/Droite: x10");
+			printf("\x1b[11;1HHaut/Bas: sat (%.2f)   X: 3D/Wide\x1b[K", sat);
+			printf("\x1b[12;1HSTART: quitter");
 			frames = 0; lastPrint = now;
 		}
 	}
 
+	C3D_RenderTargetDelete(targetLeft);
+	if (targetRight) C3D_RenderTargetDelete(targetRight);
 	sceneExit();
 	C3D_Fini();
 	gfxExit();
