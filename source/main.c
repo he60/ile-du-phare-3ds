@@ -6,6 +6,7 @@
 #include "vshader_shbin.h"
 #include "wshader_shbin.h"
 #include "audio.h"
+#include "bottom_ui.h"
 
 #define DISPLAY_TRANSFER_FLAGS \
 	(GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) | \
@@ -2006,12 +2007,12 @@ int main()
 
 	sceneInit();
 	audioInit();
+	bottomInit(world_ground, WATER_Y);
 	C3D_CullFace(GPU_CULL_NONE);
-	PrintConsole bottomScreen;
-	consoleInit(GFX_BOTTOM, &bottomScreen);
 
-	u64 last = 0, lastPrint = 0;
-	int frames = 0;
+	u64 last = 0, lastFps = 0, lastUi = 0;
+	int frames = 0, curFps = 60;
+	float curCpu = 0.0f, curGpu = 0.0f, curCmd = 0.0f;
 	while (aptMainLoop())
 	{
 		u64 now = osGetTime();
@@ -2028,16 +2029,17 @@ int main()
 			firstPerson = !firstPerson;
 			camPitch = firstPerson ? 0.05f : 0.45f;
 		}
-		// 3 boutons tactiles en bas de l'écran inférieur (y >= 168)
+		// 3 boutons tactiles graphiques en bas de l'écran inférieur (y >= 180)
 		if (kDown & KEY_TOUCH)
 		{
 			touchPosition tp;
 			hidTouchRead(&tp);
-			if (tp.py >= 160)
+			if (tp.py >= 180)
 			{
 				if (tp.px < 107)      paused = !paused;
 				else if (tp.px < 213) toggleWide = true;
 				else { firstPerson = !firstPerson; camPitch = firstPerson ? 0.05f : 0.45f; }
+				lastUi = 0;   // rafraîchit immédiatement l'écran du bas
 			}
 		}
 
@@ -2112,80 +2114,37 @@ int main()
 			}
 		C3D_FrameEnd(0);
 
-		static u64 lastMap = 0;
-		if (now - lastMap >= 250)
+		if (now - lastFps >= 1000)
 		{
-			consoleSelect(&bottomScreen);
-			// Mini-carte adaptative : zoom île principale à pied dessus, ou carte maritime de l'archipel en mer/îlots
-			const int MW = 15, MH = 11;
-			bool archipel = inBoat || (px * px + pz * pz > 4.0f * 4.0f);
-			float range = archipel ? 24.0f : 3.4f;
-			bool isNight = sunElev < 0.08f;
-			int pGX = (int)((px / range + 1.0f) * 0.5f * (MW - 1) + 0.5f);
-			int pGZ = (int)((pz / range + 1.0f) * 0.5f * (MH - 1) + 0.5f);
-			int bGX = (int)((boatX / range + 1.0f) * 0.5f * (MW - 1) + 0.5f);
-			int bGZ = (int)((boatZ / range + 1.0f) * 0.5f * (MH - 1) + 0.5f);
-			float ang = fmodf(camYaw, 2.0f * M_PI); if (ang < 0) ang += 2.0f * M_PI;
-			char pCh = (ang < 0.78f || ang > 5.50f) ? '^' : (ang < 2.35f ? '>' : (ang < 3.93f ? 'v' : '<'));
-			for (int my = 0; my < MH; my++)
-			{
-				char row[16];
-				float wz = ((float)my / (MH - 1) * 2.0f - 1.0f) * range;
-				for (int mx = 0; mx < MW; mx++)
-				{
-					float wx = ((float)mx / (MW - 1) * 2.0f - 1.0f) * range;
-					row[mx] = walkable(wx, wz) ? '.' : '~';
-				}
-				if (archipel)
-				{
-					// Affiche les 5 îlots même s'ils sont petits sur la grille 15x11
-					for (int id = 0; id < NB_ISLETS; id++)
-					{
-						int ix2 = (int)((islet_pos[id][0] / range + 1.0f) * 0.5f * (MW - 1) + 0.5f);
-						int iz2 = (int)((islet_pos[id][1] / range + 1.0f) * 0.5f * (MH - 1) + 0.5f);
-						if (iz2 == my && ix2 >= 0 && ix2 < MW) row[ix2] = '#';
-					}
-				}
-				for (int c = 0; c < NB_CRYSTALS; c++)
-				{
-					if (crystals[c].got) continue;
-					if (crystals[c].nightOnly && !isNight) continue;
-					int cx = (int)((crystals[c].x / range + 1.0f) * 0.5f * (MW - 1) + 0.5f);
-					int cz = (int)((crystals[c].z / range + 1.0f) * 0.5f * (MH - 1) + 0.5f);
-					if (cz == my && cx >= 0 && cx < MW) row[cx] = crystals[c].nightOnly ? 'o' : '*';
-				}
-				if (!inBoat && my == bGZ && bGX >= 0 && bGX < MW) row[bGX] = 'B';
-				if (my == pGZ && pGX >= 0 && pGX < MW) row[pGX] = pCh;
-				row[MW] = '\0';
-				printf("\x1b[%d;24H%s", my + 1, row);
-			}
-			printf("\x1b[13;1HCristaux: %2d/%d  Temps: %02d:%02d%s\x1b[K",
-			       crystalsGot, NB_CRYSTALS, (int)playTimer / 60, (int)playTimer % 60,
-			       gameWon ? " GAGNE!" : "");
-			if (nearBoat)      printf("\x1b[14;1H>> Appuie sur L: MONTER EN BARQUE <<\x1b[K");
-			else if (canLand)  printf("\x1b[14;1H>> Appuie sur L: DEBARQUER ICI <<\x1b[K");
-			else if (inBoat)   printf("\x1b[14;1HEn mer (B=barque, #=ilots, *=cristal)\x1b[K");
-			else               printf("\x1b[14;1H(B: barque plage  *: sol  o: nuit)\x1b[K");
-			lastMap = now;
+			curFps = frames;
+			curCpu = C3D_GetProcessingTime() * 6.0f;
+			curGpu = C3D_GetDrawingTime() * 6.0f;
+			curCmd = C3D_GetCmdBufUsage() * 100.0f;
+			frames = 0;
+			lastFps = now;
 		}
-
-		if (now - lastPrint >= 1000)
+		if (lastUi == 0 || now - lastUi >= 100)
 		{
-			consoleSelect(&bottomScreen);
-			printf("\x1b[1;1HFPS: %2d  CPU:%4.1f%%\x1b[K", frames, C3D_GetProcessingTime() * 6.0f);
-			printf("\x1b[2;1HGPU:%5.1f%% Cmd:%3.1f%%\x1b[K", C3D_GetDrawingTime() * 6.0f, C3D_GetCmdBufUsage() * 100.0f);
-			printf("\x1b[4;1HHeure: %02d:%02d%s\x1b[K", (int)(tod * 24.0f), (int)(tod * 1440.0f) % 60, paused ? " (P)" : "");
-			printf("\x1b[5;1H%s | %s\x1b[K", wideMode ? "WIDE" : (iod > 0.0f ? "3D" : "2D"), firstPerson ? "1re pers" : "3e pers");
-			printf("\x1b[6;1HSat: %.2f\x1b[K", sat);
-			printf("\x1b[16;1HPad: marcher  R: courir  L: saut/plane");
-			printf("\x1b[17;1HABXY/C-Stick: camera   SELECT: 1P/3P");
-			printf("\x1b[18;1HD-Pad G/D: heure x10   H/B: saturation");
-			printf("\x1b[19;1HSTART: quitter");
-			printf("\x1b[23;1H+-----------+-----------+-----------+");
-			printf("\x1b[24;1H|  %s  |  %s  |  %s  |",
-			       paused ? "REPREND" : " PAUSE ", wideMode ? "3D/2D  " : " WIDE  ", firstPerson ? "3e PERS" : "1rePERS");
-			printf("\x1b[25;1H+-----------+-----------+-----------+");
-			frames = 0; lastPrint = now;
+			float cpos[NB_CRYSTALS * 3];
+			bool  cgot[NB_CRYSTALS];
+			for (int i = 0; i < NB_CRYSTALS; i++)
+			{
+				cpos[i * 3 + 0] = crystals[i].x;
+				cpos[i * 3 + 1] = crystals[i].z;
+				cpos[i * 3 + 2] = crystals[i].nightOnly ? 1.0f : 0.0f;
+				cgot[i] = crystals[i].got;
+			}
+			BottomState bst = {
+				px, pz, camYaw, boatX, boatZ,
+				inBoat, nearBoat, canLand,
+				sunElev < 0.08f, paused, wideMode, firstPerson, iod > 0.0f,
+				tod, sat, playTimer,
+				crystalsGot, NB_CRYSTALS, gameWon,
+				curFps, curCpu, curGpu, curCmd,
+				cpos, cgot
+			};
+			bottomDraw(&bst);
+			lastUi = now;
 		}
 	}
 
