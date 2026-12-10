@@ -281,10 +281,11 @@ void bottomDraw(const BottomState* st)
 	}
 	drawText(fb, 14, 165, "DPAD: HEURE / SAT", 125, 150, 180);
 
-	// 4. Trois boutons tactiles graphiques en bas (y = 186..232)
-	drawButton(fb,   8, 186,  98, 44, st->paused      ? "REPRENDRE" : "PAUSE HEURE", st->paused);
-	drawButton(fb, 111, 186,  98, 44, st->wideMode    ? "MODE 3D/2D" : "MODE WIDE",  st->wideMode);
-	drawButton(fb, 214, 186,  98, 44, st->firstPerson ? "3E PERS."   : "1RE PERS.",  st->firstPerson);
+	// 4. Quatre boutons tactiles graphiques en bas (y = 186..230)
+	drawButton(fb,   8, 186, 73, 44, st->paused      ? "PLAY"  : "PAUSE", st->paused);
+	drawButton(fb,  85, 186, 73, 44, st->dayOnly     ? "JOUR"  : "24H",   st->dayOnly);
+	drawButton(fb, 162, 186, 73, 44, st->wideMode    ? "3D/2D" : "WIDE",  st->wideMode);
+	drawButton(fb, 239, 186, 73, 44, st->firstPerson ? "3E P." : "1RE P.", st->firstPerson);
 
 	memcpy(hwfb, backbuf, sizeof(backbuf));
 	gfxFlushBuffers();

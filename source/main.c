@@ -1213,6 +1213,7 @@ static float dt = 1.0f / 60.0f;   // durée de la dernière frame (secondes)
 #define DAY_LENGTH 120.0f      // secondes pour un jour complet
 static float tod = 0.75f;      // heure du jour (0..1)
 static bool  paused = false;
+static bool  dayOnly = false;  // si vrai : boucle matin -> soir -> matin (skip la nuit)
 static float sunElev = 0.0f;   // hauteur du soleil, -1..1
 static float sunDir[3], moonDir[3];   // directions monde (normalisées)
 static float Lw[3] = { 0, 1, 0 };     // direction VERS la lumière (monde)
@@ -1232,6 +1233,11 @@ static void sceneUpdate(float speed)
 	{
 		tod += dt * speed / DAY_LENGTH;
 		tod -= floorf(tod);
+		if (dayOnly)
+		{
+			if (tod > 0.79f)      tod = 0.22f;
+			else if (tod < 0.22f) tod = (speed < 0.0f) ? 0.79f : 0.22f;
+		}
 	}
 	sample_sky(tod);
 	updateSkyTexture(&sky_tex);
@@ -2029,15 +2035,16 @@ int main()
 			firstPerson = !firstPerson;
 			camPitch = firstPerson ? 0.05f : 0.45f;
 		}
-		// 3 boutons tactiles graphiques en bas de l'écran inférieur (y >= 180)
+		// 4 boutons tactiles graphiques en bas de l'écran inférieur (y >= 180)
 		if (kDown & KEY_TOUCH)
 		{
 			touchPosition tp;
 			hidTouchRead(&tp);
 			if (tp.py >= 180)
 			{
-				if (tp.px < 107)      paused = !paused;
-				else if (tp.px < 213) toggleWide = true;
+				if (tp.px < 83)       paused = !paused;
+				else if (tp.px < 160) { dayOnly = !dayOnly; if (dayOnly && (tod < 0.22f || tod > 0.79f)) tod = 0.24f; }
+				else if (tp.px < 237) toggleWide = true;
 				else { firstPerson = !firstPerson; camPitch = firstPerson ? 0.05f : 0.45f; }
 				lastUi = 0;   // rafraîchit immédiatement l'écran du bas
 			}
@@ -2155,7 +2162,7 @@ int main()
 			BottomState bst = {
 				px, pz, camYaw, boatX, boatZ,
 				inBoat, nearBoat, canLand,
-				sunElev < 0.08f, paused, wideMode, firstPerson, iod > 0.0f,
+				sunElev < 0.08f, paused, dayOnly, wideMode, firstPerson, iod > 0.0f,
 				tod, sat, playTimer,
 				crystalsGot, NB_CRYSTALS, gameWon,
 				curFps, curCpu, curGpu, curCmd,

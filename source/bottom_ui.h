@@ -6,7 +6,7 @@ typedef struct
 	float px, pz, camYaw;
 	float boatX, boatZ;
 	bool  inBoat, nearBoat, canLand;
-	bool  isNight, paused, wideMode, firstPerson, is3D;
+	bool  isNight, paused, dayOnly, wideMode, firstPerson, is3D;
 	float tod, sat, playTimer;
 	int   crystalsGot, crystalsTotal;
 	bool  gameWon;
