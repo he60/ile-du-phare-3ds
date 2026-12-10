@@ -538,18 +538,21 @@ static void build_sky(void)
 	}
 }
 
-// Convertit un buffer linéaire (0xRRGGBBAA) vers une C3D_Tex tuilée en hardware (+ mipmaps optionnels)
-static void uploadLinearTex(C3D_Tex* tex, const u32* lin, int w, int h, bool mipmap)
+static u32* tex_staging = NULL;
+
+// Tuile un buffer linéaire (0xRRGGBBAA) au format PICA200 et l'uploade en VRAM via linear RAM
+static void uploadLinearTex(C3D_Tex* tex, const u32* lin, int w, int h)
 {
-	u32* tmp = (u32*)linearAlloc((size_t)w * h * 4);
-	memcpy(tmp, lin, (size_t)w * h * 4);
-	GSPGPU_FlushDataCache(tmp, (size_t)w * h * 4);
-	const u32 flags = GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(1) | GX_TRANSFER_RAW_COPY(0) |
-		GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGBA8) |
-		GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO);
-	C3D_SyncDisplayTransfer(tmp, GX_BUFFER_DIM(w, h), (u32*)tex->data, GX_BUFFER_DIM(w, h), flags);
-	linearFree(tmp);
-	if (mipmap) C3D_TexGenerateMipmap(tex, GPU_TEXFACE_2D);
+	if (!tex_staging) tex_staging = (u32*)linearAlloc(128 * 128 * 4);
+	int tw = w >> 3;
+	for (int y = 0; y < h; y++)
+	{
+		int ty = (y >> 3) * tw, ly = (y & 7) << 3;
+		for (int x = 0; x < w; x++)
+			tex_staging[(ty + (x >> 3)) * 64 + morton8[ly + (x & 7)]] = lin[y * w + x];
+	}
+	GSPGPU_FlushDataCache(tex_staging, (size_t)w * h * 4);
+	C3D_TexUpload(tex, tex_staging);
 }
 
 // Texture 128x128 en VRAM : soleil rond éblouissant + halo exponentiel + rayons (starburst)
@@ -576,7 +579,7 @@ static bool makeSunTexture(C3D_Tex* tex)
 			float b = 0.35f + 0.65f * core;
 			buf[y * 128 + x] = (255u << 24) | ((u32)(g * 255) << 16) | ((u32)(b * 255) << 8) | (u32)(a * 255);
 		}
-	uploadLinearTex(tex, buf, 128, 128, false);
+	uploadLinearTex(tex, buf, 128, 128);
 	return true;
 }
 
@@ -595,7 +598,7 @@ static bool makeGlowTexture(C3D_Tex* tex)
 			float a = clamp01(expf(-d * d * 5.2f) * edge);
 			buf[y * 64 + x] = (255u << 24) | (255u << 16) | (255u << 8) | (u32)(a * 255);
 		}
-	uploadLinearTex(tex, buf, 64, 64, false);
+	uploadLinearTex(tex, buf, 64, 64);
 	return true;
 }
 
@@ -624,11 +627,10 @@ static float water_h(float u, float v)
 	     + 0.07f * cosf(6.0f * u + 5.0f * v + 0.4f);
 }
 
-// Normal map 128x128 en VRAM avec mipmaps matériels (rapide sur vraie 3DS)
+// Normal map 128x128 en VRAM (rapide sur vraie 3DS, sans mipmaps pour éviter les bandes noires)
 static bool makeWaterNormalTexture(C3D_Tex* tex)
 {
-	C3D_TexInitParams p = { 128, 128, (u8)C3D_TexCalcMaxLevel(128, 128), GPU_RGBA8, GPU_TEX_2D, true };
-	if (!C3D_TexInitWithParams(tex, NULL, p))
+	if (!C3D_TexInitVRAM(tex, 128, 128, GPU_RGBA8))
 		return false;
 	static u32 buf[128 * 128];
 	const float step = 2.0f * M_PI / 128.0f;
@@ -649,7 +651,7 @@ static bool makeWaterNormalTexture(C3D_Tex* tex)
 			buf[y * 128 + x] = (r << 24) | (g << 16) | (b << 8) | 0xFF;
 		}
 	}
-	uploadLinearTex(tex, buf, 128, 128, true);
+	uploadLinearTex(tex, buf, 128, 128);
 	return true;
 }
 
@@ -683,13 +685,12 @@ static void fillWaterTexture(C3D_Tex* tex)
 			buf[y * 64 + x] = ((u32)(c[0] * 255) << 24) | ((u32)(c[1] * 255) << 16) | ((u32)(c[2] * 255) << 8) | 0xFF;
 		}
 	}
-	uploadLinearTex(tex, buf, 64, 64, true);
+	uploadLinearTex(tex, buf, 64, 64);
 }
 
 static bool makeWaterTexture(C3D_Tex* tex)
 {
-	C3D_TexInitParams p = { 64, 64, (u8)C3D_TexCalcMaxLevel(64, 64), GPU_RGBA8, GPU_TEX_2D, true };
-	if (!C3D_TexInitWithParams(tex, NULL, p))
+	if (!C3D_TexInitVRAM(tex, 64, 64, GPU_RGBA8))
 		return false;
 	fillWaterTexture(tex);
 	return true;
@@ -1298,12 +1299,10 @@ static void sceneInit(void)
 
 	if (!makeWaterTexture(&water_tex)) svcBreak(USERBREAK_PANIC);
 	C3D_TexSetFilter(&water_tex, GPU_LINEAR, GPU_LINEAR);
-	C3D_TexSetFilterMipmap(&water_tex, GPU_LINEAR);
 	C3D_TexSetWrap(&water_tex, GPU_REPEAT, GPU_REPEAT);
 
 	if (!makeWaterNormalTexture(&water_norm_tex)) svcBreak(USERBREAK_PANIC);
 	C3D_TexSetFilter(&water_norm_tex, GPU_LINEAR, GPU_LINEAR);
-	C3D_TexSetFilterMipmap(&water_norm_tex, GPU_LINEAR);
 	C3D_TexSetWrap(&water_norm_tex, GPU_REPEAT, GPU_REPEAT);
 
 	// Environnement d'éclairage matériel par pixel pour l'eau (Normal Map + Phong + Fresnel)
@@ -1650,6 +1649,7 @@ static void sceneExit(void)
 	C3D_TexDelete(&water_tex);
 	C3D_TexDelete(&water_norm_tex);
 	linearFree(vbo);
+	if (tex_staging) { linearFree(tex_staging); tex_staging = NULL; }
 	shaderProgramFree(&wProgram);
 	DVLB_Free(wshader_dvlb);
 	shaderProgramFree(&program);
