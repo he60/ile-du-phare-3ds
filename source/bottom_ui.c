@@ -11,6 +11,7 @@
 
 static u8 mapIsle[MAP_W * MAP_H * 3];
 static u8 mapArch[MAP_W * MAP_H * 3];
+static u8 backbuf[320 * 240 * 3];   // tampon hors-écran : zéro clignotement sur 3DS
 
 // Mini police bitmap 5x7 (ASCII 32..95 : espace, chiffres, ponctuation, majuscules)
 static const u8 font5x7[64][5] = {
@@ -155,8 +156,9 @@ static void drawButton(u8* fb, int x, int y, int w, int h, const char* label, bo
 
 void bottomDraw(const BottomState* st)
 {
-	u8* fb = gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, NULL, NULL);
-	if (!fb) return;
+	u8* hwfb = gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, NULL, NULL);
+	if (!hwfb) return;
+	u8* fb = backbuf;
 
 	// 1. Fond sombre bleu-nuit
 	fillRect(fb, 0, 0, 320, 240, 14, 20, 32);
@@ -284,5 +286,6 @@ void bottomDraw(const BottomState* st)
 	drawButton(fb, 111, 186,  98, 44, st->wideMode    ? "MODE 3D/2D" : "MODE WIDE",  st->wideMode);
 	drawButton(fb, 214, 186,  98, 44, st->firstPerson ? "3E PERS."   : "1RE PERS.",  st->firstPerson);
 
+	memcpy(hwfb, backbuf, sizeof(backbuf));
 	gfxFlushBuffers();
 }

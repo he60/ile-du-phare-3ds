@@ -2094,7 +2094,26 @@ int main()
 		float slider = wideMode ? 0.0f : osGet3DSliderState();
 		float iod = slider * 0.14f;
 
-		audioUpdate(inBoat, sunElev < 0.08f, boatSpd);
+		// Choix dynamique du thème musical façon Wind Waker (île principale / îlot / bateau / nuit)
+		int curIslet = 0;
+		MusicTrack trk;
+		if (inBoat)
+			trk = TRACK_SEA;
+		else if (sunElev < 0.08f)
+			trk = TRACK_NIGHT;
+		else if (px * px + pz * pz > 4.2f * 4.2f)
+		{
+			trk = TRACK_ISLET;
+			float bestD2 = 1e9f;
+			for (int id = 0; id < NB_ISLETS; id++)
+			{
+				float dx = px - islet_pos[id][0], dz = pz - islet_pos[id][1];
+				if (dx * dx + dz * dz < bestD2) { bestD2 = dx * dx + dz * dz; curIslet = id; }
+			}
+		}
+		else
+			trk = TRACK_MAIN_ISLAND;
+		audioUpdate(trk, curIslet, inBoat, boatSpd);
 
 		C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
 			// Après FrameBegin : le GPU a fini la frame précédente, on peut réécrire textures et vertices dynamiques
