@@ -182,8 +182,10 @@ clean:
 	@echo clean ...
 	@rm -fr $(BUILD) $(TARGET).3dsx $(OUTPUT).smdh $(TARGET).elf $(GFXBUILD)
 
+IP ?= 192.168.3.107
+
 run: all
-	@if [ -n "$(IP)" ]; then 3dslink -a $(IP) $(TARGET).3dsx; else 3dslink $(TARGET).3dsx; fi
+	@3dslink -a $(IP) $(TARGET).3dsx
 
 #---------------------------------------------------------------------------------
 $(GFXBUILD)/%.t3x	$(BUILD)/%.h	:	%.t3s

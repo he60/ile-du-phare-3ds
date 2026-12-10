@@ -1681,11 +1681,14 @@ static void drawCrystals(const C3D_Mtx* view, const float* amb)
 	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, amb[0], amb[1], amb[2], 1.0f);
 }
 
+// Réglages 3D stéréo (ajustables en direct avec SELECT + D-pad)
+static float stereoIod = 0.095f;    // force de la profondeur lointaine
+static float stereoScr = 1.25f;     // distance du plan de l'écran (plus grand = plus de profondeur au loin)
+
 static void sceneRender(float iod)
 {
 	if (iod != 0.0f)
-		// Plan de convergence très proche (0.35 / 0.25) -> rien ne sort de l'écran, et ~15 px de vraie profondeur au loin
-		Mtx_PerspStereoTilt(&projection, C3D_AngleFromDegrees(68.0f), C3D_AspectRatioTop, 0.1f, 200.0f, iod, firstPerson ? 0.25f : 0.35f, false);
+		Mtx_PerspStereoTilt(&projection, C3D_AngleFromDegrees(68.0f), C3D_AspectRatioTop, 0.1f, 200.0f, iod, firstPerson ? (stereoScr * 0.6f) : stereoScr, false);
 	else
 		Mtx_PerspTilt(&projection, C3D_AngleFromDegrees(68.0f), C3D_AspectRatioTop, 0.1f, 200.0f, false);
 
@@ -2077,13 +2080,22 @@ int main()
 		}
 
 		bool satDirty = false;
-		if (kHeld & (KEY_DUP | KEY_DDOWN))
+		if (kHeld & KEY_SELECT)
+		{
+			// SELECT + D-pad : réglage 3D en direct (Haut/Bas = profondeur, Gauche/Droite = plan écran)
+			if (kHeld & KEY_DUP)    stereoIod = fminf(0.30f, stereoIod + 0.06f * dt);
+			if (kHeld & KEY_DDOWN)  stereoIod = fmaxf(0.01f, stereoIod - 0.06f * dt);
+			if (kHeld & KEY_DRIGHT) stereoScr = fminf(3.00f, stereoScr + 0.80f * dt);
+			if (kHeld & KEY_DLEFT)  stereoScr = fmaxf(0.25f, stereoScr - 0.80f * dt);
+		}
+		else if (kHeld & (KEY_DUP | KEY_DDOWN))
 		{
 			sat += ((kHeld & KEY_DUP) ? 0.6f : -0.6f) * dt;
 			sat = sat < 0.6f ? 0.6f : (sat > 2.2f ? 2.2f : sat);
 			satDirty = true;
 		}
-		float speed = (kHeld & KEY_DRIGHT) ? 10.0f : ((kHeld & KEY_DLEFT) ? -10.0f : 1.0f);
+		float speed = (!(kHeld & KEY_SELECT) && (kHeld & KEY_DRIGHT)) ? 10.0f
+		            : ((!(kHeld & KEY_SELECT) && (kHeld & KEY_DLEFT)) ? -10.0f : 1.0f);
 
 		circlePosition cp, cs;
 		hidCircleRead(&cp);
@@ -2100,7 +2112,7 @@ int main()
 		float camTurnY = (((kHeld & KEY_B) ? 1.5f : 0.0f) - ((kHeld & KEY_X) ? 1.5f : 0.0f)) - csy * 1.8f;
 
 		float slider = wideMode ? 0.0f : osGet3DSliderState();
-		float iod = slider * (firstPerson ? 0.024f : 0.032f);
+		float iod = slider * (firstPerson ? (stereoIod * 0.65f) : stereoIod);
 
 		// Choix dynamique du thème musical façon Wind Waker (île principale / îlot / bateau / nuit)
 		int curIslet = 0;
