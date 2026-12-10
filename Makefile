@@ -31,6 +31,9 @@ include $(DEVKITARM)/3ds_rules
 #     - icon.png
 #     - <libctru folder>/default_icon.png
 #---------------------------------------------------------------------------------
+APP_TITLE		:=	L'Ile du Phare 3D
+APP_DESCRIPTION	:=	Aventure maritime 3D sur archipel
+APP_AUTHOR		:=	Ayaka
 TARGET		:=	$(notdir $(CURDIR))
 BUILD		:=	build
 SOURCES		:=	source

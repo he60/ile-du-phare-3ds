@@ -5,9 +5,14 @@ typedef struct
 {
 	float px, pz, camYaw;
 	float boatX, boatZ;
-	bool  inBoat, nearBoat, canLand;
+	bool  inBoat, nearBoat, canLand, nearNpc, nearLh;
 	bool  isNight, paused, dayOnly, wideMode, firstPerson, is3D;
-	float tod, sat, playTimer;
+	bool  inTitle, lhLit, hasDialog;
+	const char* dlgLine1;
+	const char* dlgLine2;
+	const char* dlgLine3;
+	const char* questHint;
+	float tod, sat, playTimer, bestTime;
 	int   crystalsGot, crystalsTotal;
 	bool  gameWon;
 	int   fps;

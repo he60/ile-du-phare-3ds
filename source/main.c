@@ -907,7 +907,7 @@ static void build_sea(void)
 #define BIRD_VERTS  (NB_BIRDS * 12)
 #define NB_WAKE     16
 #define WAKE_VERTS  (NB_WAKE * 6)
-#define LH_MAX      320
+#define LH_MAX      680
 #define BEAM_VERTS  12
 
 typedef struct { float cx, cz, rad, alt, spd, ph; } Bird;
@@ -920,6 +920,32 @@ static vertex lh_mesh[LH_MAX];
 static int    n_lh = 0;
 static vertex beam_mesh[BEAM_VERTS];
 static float  lhX = 0.0f, lhY = 0.0f, lhZ = 0.0f;
+static float  npcX = 0.38f, npcZ = 2.08f, campX = -0.25f, campZ = 1.75f;
+static bool   inTitle = true, lhLit = false, nearNpc = false, nearLh = false;
+static float  titleYaw = 0.0f, bestTime = 0.0f, dlgTimer = 0.0f;
+static const char *dlg1 = NULL, *dlg2 = NULL, *dlg3 = NULL;
+
+static void showDialog(const char* l1, const char* l2, const char* l3)
+{
+	dlg1 = l1; dlg2 = l2; dlg3 = l3;
+	dlgTimer = 7.0f;
+}
+
+static void loadBestTime(void)
+{
+	FILE* f = fopen("sdmc:/3ds/ile_du_phare.sav", "rb");
+	if (f) { fread(&bestTime, sizeof(float), 1, f); fclose(f); }
+}
+
+static void saveBestTime(float t)
+{
+	if (bestTime <= 0.5f || t < bestTime)
+	{
+		bestTime = t;
+		FILE* f = fopen("sdmc:/3ds/ile_du_phare.sav", "wb");
+		if (f) { fwrite(&bestTime, sizeof(float), 1, f); fclose(f); }
+	}
+}
 
 static const float islet_pos[NB_ISLETS][4] = {
 	{  15.5f, -11.0f, 2.4f, 0.95f },
@@ -1230,6 +1256,28 @@ static void init_birds_and_lh(void)
 	add_octa(lh_mesh, &n_lh, LH_MAX, lhX, lhY + 2.30f, lhZ, 0.19f, 0.18f, 0.19f, 0.0f, C_YELLOW);
 	add_octa(lh_mesh, &n_lh, LH_MAX, lhX, lhY + 2.60f, lhZ, 0.24f, 0.22f, 0.24f, 0.0f, C_RED);
 
+	// Village sur l'île principale : Ponton en bois devant la barque + Cabane du Gardien + Feu de camp + PNJ Gardien
+	add_octa(lh_mesh, &n_lh, LH_MAX, 0.0f, WATER_Y + 0.03f, 2.55f, 0.22f, 0.03f, 0.42f, 0.0f, C_TRUNK);
+	// Cabane du Gardien (murs blancs + toit rouge + porte bois)
+	float hx = -0.68f, hz = 1.85f, hy = ground(hx, hz) - 0.03f;
+	add_octa(lh_mesh, &n_lh, LH_MAX, hx, hy + 0.18f, hz, 0.28f, 0.20f, 0.26f, 0.35f, C_WHITE);
+	add_octa(lh_mesh, &n_lh, LH_MAX, hx, hy + 0.40f, hz, 0.36f, 0.18f, 0.34f, 0.35f, C_RED);
+	// Bûches du feu de camp devant la cabane
+	float cy = ground(campX, campZ);
+	add_octa(lh_mesh, &n_lh, LH_MAX, campX, cy + 0.02f, campZ, 0.10f, 0.03f, 0.04f, 0.4f, C_TRUNK);
+	add_octa(lh_mesh, &n_lh, LH_MAX, campX, cy + 0.02f, campZ, 0.10f, 0.03f, 0.04f, 1.9f, C_TRUNK);
+	// PNJ Gardien du Phare (debout près du ponton, tunique bleue + tête + chapeau doré)
+	float ny = ground(npcX, npcZ);
+	add_octa(lh_mesh, &n_lh, LH_MAX, npcX, ny + 0.09f, npcZ, 0.065f, 0.10f, 0.065f, 0.0f, C_BLUE);
+	add_octa(lh_mesh, &n_lh, LH_MAX, npcX, ny + 0.18f, npcZ, 0.042f, 0.042f, 0.042f, 0.0f, C_SKIN);
+	add_octa(lh_mesh, &n_lh, LH_MAX, npcX, ny + 0.23f, npcZ, 0.075f, 0.045f, 0.075f, 0.0f, C_YELLOW);
+
+	// Arche / Ruines antiques sur l'îlot 0 (Nord-Est)
+	float rx = islet_pos[0][0], rz = islet_pos[0][1], ry = islet_ground(rx, rz) - 0.05f;
+	add_octa(lh_mesh, &n_lh, LH_MAX, rx - 0.32f, ry + 0.32f, rz, 0.09f, 0.38f, 0.09f, 0.0f, C_ROCK2);
+	add_octa(lh_mesh, &n_lh, LH_MAX, rx + 0.32f, ry + 0.32f, rz, 0.09f, 0.38f, 0.09f, 0.0f, C_ROCK2);
+	add_octa(lh_mesh, &n_lh, LH_MAX, rx,         ry + 0.68f, rz, 0.45f, 0.09f, 0.12f, 0.0f, C_ROCK2);
+
 	// Faisceau tournant du phare : 2 quads croisés qui s'élargissent sur 14 unités le long de -Z
 	const float L = 14.0f, r0 = 0.12f, r1 = 1.65f;
 	float b1[4][3] = { {-r0, 0, 0}, {r0, 0, 0}, {r1, 0, -L}, {-r1, 0, -L} };
@@ -1449,6 +1497,23 @@ static void sceneUpdate(float speed)
 
 static void gameUpdate(float ix, float iy, float camTurnX, float camTurnY, bool run, bool jumpDown, bool jumpHeld)
 {
+	if (dlgTimer > 0.0f) dlgTimer = fmaxf(0.0f, dlgTimer - dt);
+
+	// Mode Écran Titre : caméra panoramique douce autour de l'île
+	if (inTitle)
+	{
+		titleYaw += dt * 0.22f;
+		Mtx_Identity(&camRot);
+		Mtx_RotateX(&camRot, 0.32f, true);
+		Mtx_RotateY(&camRot, titleYaw, true);
+		Mtx_Identity(&camView);
+		Mtx_Translate(&camView, 0.0f, 0.0f, -5.8f, true);
+		Mtx_RotateX(&camView, 0.32f, true);
+		Mtx_RotateY(&camView, titleYaw, true);
+		Mtx_Translate(&camView, 0.0f, -0.55f, 0.0f, true);
+		goto update_dynamic;
+	}
+
 	camYaw   += camTurnX * dt;
 	camPitch += camTurnY * dt;
 	float minP = firstPerson ? -1.10f : 0.04f;
@@ -1470,9 +1535,13 @@ static void gameUpdate(float ix, float iy, float camTurnX, float camTurnY, bool 
 	bool moving = mag > 0.05f;
 	if (moving && mag > 1.0f) { mx /= mag; mz /= mag; mag = 1.0f; }
 
-	// Proximité de la barque / possibilité de débarquer sur une plage
+	// Proximité du Gardien, du Grand Phare, de la barque, ou d'une plage
+	float ndx = px - npcX, ndz = pz - npcZ;
+	nearNpc = !inBoat && (ndx * ndx + ndz * ndz < 0.72f * 0.72f);
+	float ldx = px - lhX, ldz = pz - lhZ;
+	nearLh = !inBoat && !lhLit && (ldx * ldx + ldz * ldz < 0.95f * 0.95f);
 	float bdx = px - boatX, bdz = pz - boatZ;
-	nearBoat = !inBoat && (bdx * bdx + bdz * bdz < 0.85f * 0.85f);
+	nearBoat = !inBoat && !nearNpc && (bdx * bdx + bdz * bdz < 0.85f * 0.85f);
 	canLand = false;
 	if (inBoat)
 	{
@@ -1484,8 +1553,40 @@ static void gameUpdate(float ix, float iy, float camTurnX, float camTurnY, bool 
 		}
 	}
 
-	// Bouton L : monter en barque, débarquer sur une île, ou sauter/parapente à pied
-	if (jumpDown && nearBoat)
+	// Bouton L : parler au Gardien, rallumer le Phare, monter/débarquer de la barque, ou sauter
+	if (jumpDown && nearNpc)
+	{
+		audioPlayCrystal(false);
+		if (lhLit)
+			showDialog("GARDIEN : BRAVO ! LE GRAND PHARE BRILLE", "A NOUVEAU SUR TOUT L'ARCHIPEL !", "EXPLORE LIBREMENT OU BAT TON RECORD !");
+		else if (crystalsGot >= NB_CRYSTALS)
+			showDialog("GARDIEN : TU AS LES 15 CRISTAUX !", "NAVIGUE VERS LE PHARE AU NORD-OUEST", "ET APPUIE SUR L POUR LE RALLUMER !");
+		else if (crystalsGot >= 8)
+			showDialog("GARDIEN : TU Y ES PRESQUE !", "MAINTIENS L EN L'AIR POUR PLANER", "ET CHERCHE SUR LES 5 ILOTS !");
+		else if (crystalsGot >= 1)
+			showDialog("GARDIEN : BEAU DEBUT ! N'OUBLIE PAS :", "LES CRISTAUX VIOLETS APPARAISSENT", "LA NUIT (BOUTON 24H EN BAS) !");
+		else
+			showDialog("GARDIEN : LE GRAND PHARE S'EST ETEINT !", "TROUVE LES 15 CRISTAUX SUR LES ILES.", "PRENDS MA BARQUE SUR LE PONTON !");
+		jumpDown = false;
+	}
+	else if (jumpDown && nearLh)
+	{
+		if (crystalsGot >= NB_CRYSTALS)
+		{
+			lhLit = true;
+			gameWon = true;
+			saveBestTime(playTimer);
+			audioPlayWin();
+			showDialog("LE GRAND PHARE EST RALLUME !", "FELICITATIONS, TU AS SAUVE L'ARCHIPEL !", "TON MEILLEUR TEMPS EST SAUVEGARDE !");
+		}
+		else
+		{
+			audioPlayJump();
+			showDialog("LE PHARE EST ETEINT...", "IL FAUT LES 15 CRISTAUX DE L'ARCHIPEL", "POUR RALLUMER LA GEMME SOLAIRE !");
+		}
+		jumpDown = false;
+	}
+	else if (jumpDown && nearBoat)
 	{
 		inBoat = true;
 		onGround = true; vy = 0.0f;
@@ -1572,8 +1673,9 @@ static void gameUpdate(float ix, float iy, float camTurnX, float camTurnY, bool 
 			crystals[i].got = true;
 			crystals[i].popT = 1.0f;
 			crystalsGot++;
-			if (crystalsGot >= NB_CRYSTALS) { gameWon = true; audioPlayWin(); }
-			else audioPlayCrystal(crystals[i].nightOnly);
+			audioPlayCrystal(crystals[i].nightOnly);
+			if (crystalsGot >= NB_CRYSTALS && !lhLit)
+				showDialog("15/15 CRISTAUX REUNIS !", "VA AU GRAND PHARE (ILOT NORD-OUEST)", "ET APPUIE SUR L POUR LE RALLUMER !");
 		}
 	}
 
@@ -1594,6 +1696,7 @@ static void gameUpdate(float ix, float iy, float camTurnX, float camTurnY, bool 
 		Mtx_Translate(&camView, -px, -(py + 0.21f + bob), -pz, true);
 	}
 
+update_dynamic:
 	// Ombres : 8 arbres par frame (la lumière change lentement), joueur à chaque frame
 	static int sh_next = 0;
 	static bool first = true;
@@ -2230,7 +2333,7 @@ static void sceneRender(float iod)
 		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, 0.96f, 0.99f, 1.0f, 0.65f * (0.30f + 0.70f * bright));
 		C3D_DrawArrays(GPU_TRIANGLES, OFF_WAKE, WAKE_VERTS);
 
-		// Lucioles + halos lumineux des cristaux + phare la nuit (mélange additif)
+		// Lucioles + feu de camp + phare (s'allume quand la quête est finie ou faiblement la nuit)
 		C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE, GPU_SRC_ALPHA, GPU_ONE);
 		float ffVis = clamp01((0.10f - sunElev) * 6.0f);
 		if (ffVis > 0.0f)
@@ -2239,16 +2342,38 @@ static void sceneRender(float iod)
 			C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, 0.78f, 1.0f, 0.32f, 0.95f * ffVis);
 			C3D_DrawArrays(GPU_TRIANGLES, OFF_FF, FF_VERTS);
 
-			// Faisceau tournant du phare + halo doré de sa lanterne (visible de tout l'archipel la nuit !)
-			C3D_Mtx lhm;
-			Mtx_Copy(&lhm, &camView);
-			Mtx_Translate(&lhm, lhX, lhY + 2.30f, lhZ, true);
-			Mtx_RotateY(&lhm, waterT * 0.55f, true);
-			Mtx_RotateX(&lhm, -0.06f, true);
-			C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &lhm);
-			C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, 1.0f, 0.88f, 0.45f, 0.42f * ffVis);
-			C3D_DrawArrays(GPU_TRIANGLES, OFF_BEAM, BEAM_VERTS);
-
+			// Lueur chaude du feu de camp devant la cabane du Gardien
+			float cy = ground(campX, campZ) + 0.08f;
+			float vx = camView.r[0].x * campX + camView.r[0].y * cy + camView.r[0].z * campZ + camView.r[0].w;
+			float vy2 = camView.r[1].x * campX + camView.r[1].y * cy + camView.r[1].z * campZ + camView.r[1].w;
+			float vz = camView.r[2].x * campX + camView.r[2].y * cy + camView.r[2].z * campZ + camView.r[2].w;
+			if (vz < -0.1f)
+			{
+				float flick = 0.032f + 0.008f * sinf(waterT * 9.0f);
+				C3D_Mtx fm2;
+				Mtx_Identity(&fm2);
+				Mtx_Translate(&fm2, vx, vy2, vz, true);
+				Mtx_Scale(&fm2, flick, flick, 1.0f);
+				C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &fm2);
+				C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, 1.0f, 0.55f, 0.15f, 0.90f * ffVis);
+				C3D_DrawArrays(GPU_TRIANGLES, OFF_SUN, SUN_VERTS);
+			}
+		}
+		// Faisceau tournant du Grand Phare : éteint tant qu'il n'est pas rallumé (ou halo faible d'alerte la nuit)
+		float lhPower = lhLit ? 1.0f : (0.18f * ffVis);
+		if (lhPower > 0.01f)
+		{
+			if (lhLit)
+			{
+				C3D_Mtx lhm;
+				Mtx_Copy(&lhm, &camView);
+				Mtx_Translate(&lhm, lhX, lhY + 2.30f, lhZ, true);
+				Mtx_RotateY(&lhm, waterT * 0.65f, true);
+				Mtx_RotateX(&lhm, -0.05f, true);
+				C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &lhm);
+				C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, 1.0f, 0.90f, 0.45f, 0.50f);
+				C3D_DrawArrays(GPU_TRIANGLES, OFF_BEAM, BEAM_VERTS);
+			}
 			float vx = camView.r[0].x * lhX + camView.r[0].y * (lhY + 2.30f) + camView.r[0].z * lhZ + camView.r[0].w;
 			float vy2 = camView.r[1].x * lhX + camView.r[1].y * (lhY + 2.30f) + camView.r[1].z * lhZ + camView.r[1].w;
 			float vz = camView.r[2].x * lhX + camView.r[2].y * (lhY + 2.30f) + camView.r[2].z * lhZ + camView.r[2].w;
@@ -2257,9 +2382,10 @@ static void sceneRender(float iod)
 				C3D_Mtx gm;
 				Mtx_Identity(&gm);
 				Mtx_Translate(&gm, vx, vy2, vz, true);
-				Mtx_Scale(&gm, 0.085f, 0.085f, 1.0f);
+				float sc = lhLit ? 0.11f : 0.045f;
+				Mtx_Scale(&gm, sc, sc, 1.0f);
 				C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &gm);
-				C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, 1.0f, 0.90f, 0.48f, 0.90f * ffVis);
+				C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, 1.0f, 0.90f, 0.48f, lhPower);
 				C3D_DrawArrays(GPU_TRIANGLES, OFF_SUN, SUN_VERTS);
 			}
 		}
@@ -2325,6 +2451,7 @@ int main()
 	C3D_RenderTargetSetOutput(targetRight, GFX_TOP, GFX_RIGHT, DISPLAY_TRANSFER_FLAGS);
 
 	sceneInit();
+	loadBestTime();
 	audioInit();
 	bottomInit(world_ground, WATER_Y);
 	C3D_CullFace(GPU_CULL_NONE);
@@ -2340,26 +2467,40 @@ int main()
 
 		hidScanInput();
 		u32 kDown = hidKeysDown(), kHeld = hidKeysHeld();
-		if (kDown & KEY_START) break;
+		if (!inTitle && (kDown & KEY_START)) break;
 
 		bool toggleWide = false;
-		if (kDown & KEY_SELECT)
+		if (inTitle)
 		{
-			firstPerson = !firstPerson;
-			camPitch = firstPerson ? 0.05f : 0.45f;
-		}
-		// 4 boutons tactiles graphiques en bas de l'écran inférieur (y >= 180)
-		if (kDown & KEY_TOUCH)
-		{
-			touchPosition tp;
-			hidTouchRead(&tp);
-			if (tp.py >= 180)
+			if (kDown & (KEY_A | KEY_START | KEY_TOUCH))
 			{
-				if (tp.px < 83)       paused = !paused;
-				else if (tp.px < 160) { dayOnly = !dayOnly; if (dayOnly && (tod < 0.22f || tod > 0.79f)) tod = 0.24f; }
-				else if (tp.px < 237) toggleWide = true;
-				else { firstPerson = !firstPerson; camPitch = firstPerson ? 0.05f : 0.45f; }
-				lastUi = 0;   // rafraîchit immédiatement l'écran du bas
+				inTitle = false;
+				audioPlayCrystal(false);
+				showDialog("GARDIEN : LE GRAND PHARE S'EST ETEINT !", "TROUVE LES 15 CRISTAUX SUR LES ILES.", "PARLE-MOI PRES DU PONTON (BOUTON L) !");
+				lastUi = 0;
+			}
+		}
+		else
+		{
+			if (kDown & KEY_SELECT)
+			{
+				firstPerson = !firstPerson;
+				camPitch = firstPerson ? 0.05f : 0.45f;
+			}
+			// 4 boutons tactiles (ou fermer le dialogue si ouvert)
+			if (kDown & KEY_TOUCH)
+			{
+				touchPosition tp;
+				hidTouchRead(&tp);
+				if (tp.py >= 180)
+				{
+					if (dlgTimer > 0.0f) { dlgTimer = 0.0f; }
+					else if (tp.px < 83)  paused = !paused;
+					else if (tp.px < 160) { dayOnly = !dayOnly; if (dayOnly && (tod < 0.22f || tod > 0.79f)) tod = 0.24f; }
+					else if (tp.px < 237) toggleWide = true;
+					else { firstPerson = !firstPerson; camPitch = firstPerson ? 0.05f : 0.45f; }
+					lastUi = 0;
+				}
 			}
 		}
 
@@ -2481,11 +2622,15 @@ int main()
 				cpos[i * 3 + 2] = crystals[i].nightOnly ? 1.0f : 0.0f;
 				cgot[i] = crystals[i].got;
 			}
+			const char* qhint = lhLit ? "PHARE RALLUME !" :
+			                    (crystalsGot >= NB_CRYSTALS ? "VA AU PHARE (NO)" :
+			                    (crystalsGot == 0 ? "PARLE AU GARDIEN" : "CHERCHE CRISTAUX"));
 			BottomState bst = {
 				px, pz, camYaw, boatX, boatZ,
-				inBoat, nearBoat, canLand,
+				inBoat, nearBoat, canLand, nearNpc, nearLh,
 				sunElev < 0.08f, paused, dayOnly, wideMode, firstPerson, iod > 0.0f,
-				tod, sat, playTimer,
+				inTitle, lhLit, dlgTimer > 0.0f, dlg1, dlg2, dlg3, qhint,
+				tod, sat, playTimer, bestTime,
 				crystalsGot, NB_CRYSTALS, gameWon,
 				curFps, curCpu, curGpu, curCmd,
 				cpos, cgot

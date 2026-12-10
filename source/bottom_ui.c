@@ -93,6 +93,23 @@ static void drawText(u8* fb, int x, int y, const char* s, u8 r, u8 g, u8 b)
 	}
 }
 
+static void drawText2x(u8* fb, int x, int y, const char* s, u8 r, u8 g, u8 b)
+{
+	for (; *s; s++, x += 12)
+	{
+		char c = *s;
+		if (c >= 'a' && c <= 'z') c -= 32;
+		if (c < 32 || c > 95) continue;
+		const u8* glyph = font5x7[c - 32];
+		for (int col = 0; col < 5; col++)
+		{
+			u8 bits = glyph[col];
+			for (int row = 0; row < 7; row++)
+				if (bits & (1 << row)) fillRect(fb, x + col * 2, y + row * 2, 2, 2, r, g, b);
+		}
+	}
+}
+
 static void bakeMap(u8* dst, GroundFn gfn, float waterY, float range)
 {
 	for (int y = 0; y < MAP_H; y++)
@@ -162,6 +179,30 @@ void bottomDraw(const BottomState* st)
 
 	// 1. Fond sombre bleu-nuit
 	fillRect(fb, 0, 0, 320, 240, 14, 20, 32);
+
+	// Écran titre si le jeu n'a pas encore démarré
+	if (st->inTitle)
+	{
+		drawBox(fb, 10, 10, 300, 220, 80, 140, 195);
+		drawBox(fb, 14, 14, 292, 212, 42, 72, 110);
+		drawText2x(fb, 58, 34, "L'ILE DU PHARE 3D", 255, 226, 110);
+		drawText(fb, 68, 58, "AVENTURE MARITIME SUR ARCHIPEL", 140, 215, 255);
+		fillRect(fb, 40, 74, 240, 1, 55, 95, 135);
+		drawText(fb, 40, 86, "LE GRAND PHARE S'EST ETEINT...", 220, 232, 245);
+		drawText(fb, 40, 99, "EXPLORE LES 5 ILES EN BARQUE,", 200, 220, 240);
+		drawText(fb, 40, 112, "TROUVE LES 15 CRISTAUX ET", 200, 220, 240);
+		drawText(fb, 40, 125, "RALLUME LA LUMIERE !", 255, 230, 120);
+		if (st->bestTime > 0.5f)
+		{
+			char bt[40];
+			snprintf(bt, sizeof(bt), "MEILLEUR TEMPS : %02d:%02d", (int)st->bestTime / 60, (int)st->bestTime % 60);
+			drawText(fb, 92, 146, bt, 120, 255, 150);
+		}
+		drawButton(fb, 84, 168, 152, 44, "JOUER  (A / TOUCHER)", true);
+		memcpy(hwfb, backbuf, sizeof(backbuf));
+		gfxFlushBuffers();
+		return;
+	}
 
 	// 2. Carte visuelle à droite (zoom île ou vue archipel)
 	bool archipel = st->inBoat || (st->px * st->px + st->pz * st->pz > 4.0f * 4.0f);
@@ -256,9 +297,19 @@ void bottomDraw(const BottomState* st)
 	snprintf(buf, sizeof(buf), "GPU %4.1f%% CMD %2.0f%%", st->gpu, st->cmd);
 	drawText(fb, 14, 112, buf, st->gpu > 95.0f ? 255 : 185, st->gpu > 95.0f ? 120 : 235, 140);
 
-	// Bandeau d'action contextuelle (barque / débarquement / contrôles)
+	// Bandeau d'action contextuelle (PNJ / Phare / barque / débarquement / objectif)
 	fillRect(fb, 14, 126, 116, 1, 45, 65, 95);
-	if (st->nearBoat)
+	if (st->nearNpc)
+	{
+		fillRect(fb, 14, 132, 116, 18, 45, 110, 150);
+		drawText(fb, 18, 138, "L: PARLER GARDIEN", 255, 255, 255);
+	}
+	else if (st->nearLh)
+	{
+		fillRect(fb, 14, 132, 116, 18, 175, 125, 30);
+		drawText(fb, 18, 138, "L: RALLUMER PHARE", 255, 255, 255);
+	}
+	else if (st->nearBoat)
 	{
 		fillRect(fb, 14, 132, 116, 18, 45, 120, 70);
 		drawText(fb, 20, 138, "L: MONTER BARQUE", 255, 255, 255);
@@ -279,13 +330,25 @@ void bottomDraw(const BottomState* st)
 		drawText(fb, 14, 143, "R: COURIR", 170, 195, 220);
 		drawText(fb, 14, 154, "ABXY: CAMERA", 170, 195, 220);
 	}
-	drawText(fb, 14, 165, "DPAD: HEURE / SAT", 125, 150, 180);
+	if (st->questHint)
+		drawText(fb, 14, 165, st->questHint, 255, 225, 125);
 
-	// 4. Quatre boutons tactiles graphiques en bas (y = 186..230)
-	drawButton(fb,   8, 186, 73, 44, st->paused      ? "PLAY"  : "PAUSE", st->paused);
-	drawButton(fb,  85, 186, 73, 44, st->dayOnly     ? "JOUR"  : "24H",   st->dayOnly);
-	drawButton(fb, 162, 186, 73, 44, st->wideMode    ? "3D/2D" : "WIDE",  st->wideMode);
-	drawButton(fb, 239, 186, 73, 44, st->firstPerson ? "3E P." : "1RE P.", st->firstPerson);
+	// 4. Boîte de dialogue (si active) OU les 4 boutons tactiles en bas
+	if (st->hasDialog)
+	{
+		fillRect(fb, 8, 180, 304, 54, 18, 30, 52);
+		drawBox(fb, 8, 180, 304, 54, 240, 205, 100);
+		if (st->dlgLine1) drawText(fb, 16, 188, st->dlgLine1, 255, 240, 175);
+		if (st->dlgLine2) drawText(fb, 16, 201, st->dlgLine2, 235, 242, 252);
+		if (st->dlgLine3) drawText(fb, 16, 214, st->dlgLine3, 170, 215, 255);
+	}
+	else
+	{
+		drawButton(fb,   8, 186, 73, 44, st->paused      ? "PLAY"  : "PAUSE", st->paused);
+		drawButton(fb,  85, 186, 73, 44, st->dayOnly     ? "JOUR"  : "24H",   st->dayOnly);
+		drawButton(fb, 162, 186, 73, 44, st->wideMode    ? "3D/2D" : "WIDE",  st->wideMode);
+		drawButton(fb, 239, 186, 73, 44, st->firstPerson ? "3E P." : "1RE P.", st->firstPerson);
+	}
 
 	memcpy(hwfb, backbuf, sizeof(backbuf));
 	gfxFlushBuffers();
