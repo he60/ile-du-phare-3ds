@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <math.h>
 #include "vshader_shbin.h"
+#include "wshader_shbin.h"
 
 #define DISPLAY_TRANSFER_FLAGS \
 	(GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) | \
@@ -72,9 +73,11 @@ static void flat_tri(vertex* o, const float* p0, const float* p1, const float* p
 #define ISLE_R        3.2f      // rayon moyen de l'île
 #define WATER_Y       0.045f    // niveau de la mer
 #define SEABED_Y     -0.45f     // profondeur du fond marin
-#define ILE_SEGMENTS  64
-#define RINGS         20
-#define ILE_VERTS     (ILE_SEGMENTS * (6 * RINGS + 3))
+#define ILE_SEGMENTS    64
+#define RINGS           20
+#define ILE_TOP_VERTS   (ILE_SEGMENTS * (6 * RINGS - 3))
+#define ILE_SHELF_VERTS (ILE_SEGMENTS * 6)
+#define ILE_VERTS       (ILE_TOP_VERTS + ILE_SHELF_VERTS)
 
 static vertex ile[ILE_VERTS];
 static float  rtab[ILE_SEGMENTS];
@@ -177,19 +180,22 @@ static void shelf_pos(int i, float* p)
 static void build_island(void)
 {
 	int n = 0;
-	const float ctr[3] = { 0.0f, -2.0f, 0.0f };
+	// 1. Dessus émergé (contigu au début du VBO : utilisé seul pour la réflexion dans l'eau)
 	for (int i = 0; i < ILE_SEGMENTS; i++)
 	{
 		int j = (i + 1) % ILE_SEGMENTS;
-
 		top_tri(&n, i, 0, i, 1, j, 1);
 		for (int k = 1; k < RINGS; k++)
 		{
 			top_tri(&n, i, k, i, k + 1, j, k + 1);
 			top_tri(&n, i, k, j, k + 1, j, k);
 		}
-
-		// Talus sous-marin : la plage descend en pente douce sous la mer jusqu'au fond
+	}
+	// 2. Talus sous-marin : la plage descend en pente douce sous la mer jusqu'au fond
+	const float ctr[3] = { 0.0f, -2.0f, 0.0f };
+	for (int i = 0; i < ILE_SEGMENTS; i++)
+	{
+		int j = (i + 1) % ILE_SEGMENTS;
 		vertex ra, rb;
 		top_vertex(&ra, i, RINGS); top_vertex(&rb, j, RINGS);
 		float sa[3], sb[3];
@@ -565,8 +571,53 @@ static bool makeSunTexture(C3D_Tex* tex)
 static vertex sea[SEA_VERTS];
 static vertex seabed[SEABED_VERTS];
 static vertex foam[FOAM_VERTS];
-static C3D_Tex water_tex;
+static C3D_Tex water_tex, water_norm_tex;
 static C3D_FogLut fog_lut;
+
+static float water_h(float u, float v)
+{
+	return 0.35f * sinf(2.0f * u + 1.0f * v)
+	     + 0.25f * sinf(3.0f * u - 2.0f * v + 1.1f)
+	     + 0.18f * cosf(5.0f * u + 4.0f * v - 0.6f)
+	     + 0.12f * sinf(7.0f * u - 6.0f * v + 2.3f)
+	     + 0.08f * cosf(11.0f * u + 9.0f * v);
+}
+
+// Normal map 128x128 sans couture pour l'éclairage par pixel (GPU_BUMP_AS_BUMP)
+static bool makeWaterNormalTexture(C3D_Tex* tex)
+{
+	if (!C3D_TexInit(tex, 128, 128, GPU_RGBA8))
+		return false;
+	u32* px = (u32*)tex->data;
+	const float step = 2.0f * M_PI / 128.0f;
+	const float strength = 0.24f;
+	for (int y = 0; y < 128; y++)
+	{
+		float v = y * step;
+		for (int x = 0; x < 128; x++)
+		{
+			float u = x * step;
+			float dx = (water_h(u + step, v) - water_h(u - step, v)) / (2.0f * step);
+			float dy = (water_h(u, v + step) - water_h(u, v - step)) / (2.0f * step);
+			float n[3] = { -dx * strength, -dy * strength, 1.0f };
+			normalize3(n);
+			u32 r = (u32)((n[0] * 0.5f + 0.5f) * 255.0f);
+			u32 g = (u32)((n[1] * 0.5f + 0.5f) * 255.0f);
+			u32 b = (u32)((n[2] * 0.5f + 0.5f) * 255.0f);
+			px[((y / 8) * 16 + (x / 8)) * 64 + morton8[(y & 7) * 8 + (x & 7)]] =
+				(r << 24) | (g << 16) | (b << 8) | 0xFF;
+		}
+	}
+	GSPGPU_FlushDataCache(tex->data, tex->size);
+	return true;
+}
+
+static float water_fresnel(float x, float param)
+{
+	(void)param;
+	// x = dot(N, V) : 0 a l'horizon (reflet miroir), 1 a la verticale (eau turquoise)
+	return clamp01(0.14f + 0.62f * powf(clamp01(x), 0.85f));
+}
 
 static void fillWaterTexture(C3D_Tex* tex)
 {
@@ -751,24 +802,33 @@ static shaderProgram_s program;
 static int uLoc_projection, uLoc_modelView;
 static int uLoc_lightVec, uLoc_lightHalfVec, uLoc_lightClr, uLoc_ambClr, uLoc_material;
 static int uLoc_swayU, uLoc_swayAmp, uLoc_uvOffset;
+
+// Shader eau (Fragment Lighting + Normal Mapping + Fresnel materiels du PICA200)
+static DVLB_s* wshader_dvlb;
+static shaderProgram_s wProgram;
+static int uLoc_wProj, uLoc_wMv, uLoc_wSwayU, uLoc_wSwayAmp;
+static int uLoc_wUvOff0, uLoc_wUvOff1, uLoc_wUvScale, uLoc_wQuat;
+static C3D_LightEnv waterLightEnv;
+static C3D_Light    waterLight;
+static C3D_LightLut lut_waterSpec, lut_waterFresnel;
+
 static C3D_Mtx projection;
 static C3D_Mtx material =
 {
 	{
 	{ { 1.0f, 1.0f, 1.0f, 1.0f } },    // Ambient (couleur et alpha viennent de ambClr)
-	{ { 0.0f, 0.60f, 0.60f, 0.60f } }, // Diffuse
+	{ { 0.0f, 0.78f, 0.78f, 0.78f } }, // Diffuse (contraste lumineux)
 	{ { 0.0f, 0.05f, 0.05f, 0.05f } }, // Specular (quasi nul)
 	{ { 0.0f, 0.0f, 0.0f, 0.0f } },    // Emission
 	}
 };
-static C3D_Mtx waterMaterial =
+static const C3D_Material waterPicaMat =
 {
-	{
-	{ { 1.0f, 1.0f, 1.0f, 1.0f } },    // Ambient (couleur et alpha viennent de ambClr)
-	{ { 0.0f, 0.55f, 0.55f, 0.55f } }, // Diffuse
-	{ { 0.0f, 1.00f, 1.00f, 1.00f } }, // Specular (reflet du soleil/lune sur les vagues)
-	{ { 0.0f, 0.0f, 0.0f, 0.0f } },    // Emission
-	}
+	{ 1.0f, 1.0f, 1.0f }, // ambient
+	{ 0.50f, 0.50f, 0.50f }, // diffuse
+	{ 1.0f, 1.0f, 1.0f }, // specular0 (reflet du soleil/lune par pixel)
+	{ 0.0f, 0.0f, 0.0f }, // specular1
+	{ 0.0f, 0.0f, 0.0f }, // emission
 };
 
 static float dt = 1.0f / 60.0f;   // durée de la dernière frame (secondes)
@@ -890,6 +950,19 @@ static void sceneInit(void)
 	uLoc_swayAmp      = shaderInstanceGetUniformLocation(program.vertexShader, "swayAmp");
 	uLoc_uvOffset     = shaderInstanceGetUniformLocation(program.vertexShader, "uvOffset");
 
+	// Shader eau (Fragment Lighting + Normal Mapping + Fresnel)
+	wshader_dvlb = DVLB_ParseFile((u32*)wshader_shbin, wshader_shbin_size);
+	shaderProgramInit(&wProgram);
+	shaderProgramSetVsh(&wProgram, &wshader_dvlb->DVLE[0]);
+	uLoc_wProj    = shaderInstanceGetUniformLocation(wProgram.vertexShader, "projection");
+	uLoc_wMv      = shaderInstanceGetUniformLocation(wProgram.vertexShader, "modelView");
+	uLoc_wSwayU   = shaderInstanceGetUniformLocation(wProgram.vertexShader, "swayU");
+	uLoc_wSwayAmp = shaderInstanceGetUniformLocation(wProgram.vertexShader, "swayAmp");
+	uLoc_wUvOff0  = shaderInstanceGetUniformLocation(wProgram.vertexShader, "uvOff0");
+	uLoc_wUvOff1  = shaderInstanceGetUniformLocation(wProgram.vertexShader, "uvOff1");
+	uLoc_wUvScale = shaderInstanceGetUniformLocation(wProgram.vertexShader, "uvScale");
+	uLoc_wQuat    = shaderInstanceGetUniformLocation(wProgram.vertexShader, "waterQuat");
+
 	C3D_AttrInfo* attrInfo = C3D_GetAttrInfo();
 	AttrInfo_Init(attrInfo);
 	AttrInfo_AddLoader(attrInfo, 0, GPU_FLOAT, 3); // v0=position
@@ -942,6 +1015,22 @@ static void sceneInit(void)
 	C3D_TexSetFilter(&water_tex, GPU_LINEAR, GPU_LINEAR);
 	C3D_TexSetWrap(&water_tex, GPU_REPEAT, GPU_REPEAT);
 
+	if (!makeWaterNormalTexture(&water_norm_tex)) svcBreak(USERBREAK_PANIC);
+	C3D_TexSetFilter(&water_norm_tex, GPU_LINEAR, GPU_LINEAR);
+	C3D_TexSetWrap(&water_norm_tex, GPU_REPEAT, GPU_REPEAT);
+
+	// Environnement d'éclairage matériel par pixel pour l'eau (Normal Map + Phong + Fresnel)
+	C3D_LightEnvInit(&waterLightEnv);
+	C3D_LightEnvMaterial(&waterLightEnv, &waterPicaMat);
+	C3D_LightEnvBumpMode(&waterLightEnv, GPU_BUMP_AS_BUMP);
+	C3D_LightEnvBumpSel(&waterLightEnv, 1);
+	LightLut_Phong(&lut_waterSpec, 90.0f);
+	C3D_LightEnvLut(&waterLightEnv, GPU_LUT_D0, GPU_LUTINPUT_NH, false, &lut_waterSpec);
+	LightLut_FromFunc(&lut_waterFresnel, water_fresnel, 0.0f, false);
+	C3D_LightEnvLut(&waterLightEnv, GPU_LUT_FR, GPU_LUTINPUT_NV, false, &lut_waterFresnel);
+	C3D_LightEnvFresnel(&waterLightEnv, GPU_PRI_ALPHA_FRESNEL);
+	C3D_LightInit(&waterLight, &waterLightEnv);
+
 	// Brouillard matériel : fond l'océan dans l'horizon du ciel
 	FogLut_Exp(&fog_lut, 0.025f, 1.6f, 0.1f, 200.0f);
 	C3D_FogLutBind(&fog_lut);
@@ -956,13 +1045,25 @@ static void sceneInit(void)
 	px = 0.0f; pz = 0.0f; py = ground(px, pz);
 }
 
-// Dessine un disque (soleil / lune) dans la direction dir (monde) : billboard en repère vue
-static void drawGlow(const float* dir, float scale, float r, float g, float b, float a)
+static void setSimpleTexEnv(void)
+{
+	C3D_LightEnvBind(NULL);
+	C3D_TexEnv* env = C3D_GetTexEnv(0);
+	C3D_TexEnvInit(env);
+	C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, GPU_PRIMARY_COLOR, 0);
+	C3D_TexEnvFunc(env, C3D_Both, GPU_MODULATE);
+	C3D_TexEnvInit(C3D_GetTexEnv(1));
+	C3D_TexEnvInit(C3D_GetTexEnv(2));
+	C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
+}
+
+// Dessine un disque (soleil / lune / bloom) dans la direction dir (monde) selon la rotation rot
+static void drawGlow(const C3D_Mtx* rot, const float* dir, float scale, float r, float g, float b, float a)
 {
 	const float R = 90.0f;
 	float p[3];
 	for (int i = 0; i < 3; i++)
-		p[i] = R * (camRot.r[i].x * dir[0] + camRot.r[i].y * dir[1] + camRot.r[i].z * dir[2]);
+		p[i] = R * (rot->r[i].x * dir[0] + rot->r[i].y * dir[1] + rot->r[i].z * dir[2]);
 	C3D_Mtx m;
 	Mtx_Identity(&m);
 	Mtx_Translate(&m, p[0], p[1], p[2], true);
@@ -972,31 +1073,23 @@ static void drawGlow(const float* dir, float scale, float r, float g, float b, f
 	C3D_DrawArrays(GPU_TRIANGLES, OFF_SUN, SUN_VERTS);
 }
 
-static void sceneRender(void)
+// Dessine le ciel complet (dôme + étoiles + soleil + bloom additif + lune)
+static void drawSky(const C3D_Mtx* rot)
 {
-	// Uniformes communs
-	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_projection, &projection);
-	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_material,   &material);
-	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_swayU,    sinf(swayT), cosf(swayT), 0.0f, 0.0f);
-	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_swayAmp,  0.03f, 0.0f, 0.02f, 0.0f);
-	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_uvOffset, 0.0f, 0.0f, 0.0f, 0.0f);
-	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_lightClr, 0.0f, 0.0f, 0.0f, 0.0f);
-
-	// --- Ciel : sans brouillard ni profondeur ---
 	C3D_FogGasMode(GPU_NO_FOG, GPU_PLAIN_DENSITY, false);
 	C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
-	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &camRot);
+	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_lightClr, 0.0f, 0.0f, 0.0f, 0.0f);
+	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, rot);
 	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, 1.0f, 1.0f, 1.0f, 1.0f);
 	C3D_TexBind(0, &sky_tex);
 	C3D_DrawArrays(GPU_TRIANGLES, OFF_DOME, DOME_VERTS);
 
 	C3D_TexBind(0, &sun_tex);
-
 	float night = clamp01(-sunElev * 4.0f);
 	if (night > 0.0f)
 	{
 		C3D_Mtx st;
-		Mtx_Copy(&st, &camRot);
+		Mtx_Copy(&st, rot);
 		Mtx_RotateY(&st, starYaw, true);
 		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &st);
 		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, 0.9f, 0.95f, 1.0f, night);
@@ -1006,25 +1099,45 @@ static void sceneRender(void)
 	if (sunFade > 0.0f)
 	{
 		float e = clamp01(sunElev * 3.0f);
-		drawGlow(sunDir, 1.0f + 0.5f * (1.0f - e), 1.0f, 0.45f + 0.5f * e, 0.2f + 0.65f * e, sunFade);
+		float s = 1.0f + 0.5f * (1.0f - e);
+		// Disque solaire + grand halo bloom additif ("RTX glow")
+		drawGlow(rot, sunDir, s, 1.0f, 0.60f + 0.40f * e, 0.30f + 0.65f * e, sunFade);
+		C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE, GPU_SRC_ALPHA, GPU_ONE);
+		drawGlow(rot, sunDir, s * 3.4f, 1.0f, 0.55f + 0.35f * e, 0.20f + 0.45f * e, 0.42f * sunFade);
+		C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
 	}
 	float moonFade = clamp01((-sunElev + 0.15f) * 8.0f);
 	if (moonFade > 0.0f)
-		drawGlow(moonDir, 0.7f, 0.75f, 0.82f, 1.0f, moonFade);
+		drawGlow(rot, moonDir, 0.7f, 0.75f, 0.82f, 1.0f, moonFade);
+}
 
+static void sceneRender(void)
+{
+	C3D_BindProgram(&program);
+	setSimpleTexEnv();
+	C3D_StencilTest(false, GPU_ALWAYS, 0, 0xFF, 0x00);
+
+	// Uniformes communs (vshader)
+	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_projection, &projection);
+	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_material,   &material);
+	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_swayU,    sinf(swayT), cosf(swayT), 0.0f, 0.0f);
+	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_swayAmp,  0.03f, 0.0f, 0.02f, 0.0f);
+	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_uvOffset, 0.0f, 0.0f, 0.0f, 0.0f);
+
+	// 1. --- Ciel normal ---
+	drawSky(&camRot);
+
+	// 2. --- Scène principale (île + ombres + arbres + joueur) avec brouillard matériel ---
 	C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
 	C3D_TexBind(0, &pal_tex);
-
-	// Brouillard matériel couleur horizon (format 0xBBGGRR)
 	u32 fogCol = ((u32)cur[2] << 16) | ((u32)cur[1] << 8) | (u32)cur[0];
 	C3D_FogColor(fogCol);
 	C3D_FogGasMode(GPU_FOG, GPU_PLAIN_DENSITY, false);
 
-	// --- Lumière en repère vue ---
 	float lv[3];
 	for (int i = 0; i < 3; i++)
 		lv[i] = camRot.r[i].x * Lw[0] + camRot.r[i].y * Lw[1] + camRot.r[i].z * Lw[2];
-	float H[3] = { lv[0], lv[1], lv[2] + 1.0f };   // half-vector = L + V
+	float H[3] = { lv[0], lv[1], lv[2] + 1.0f };
 	normalize3(H);
 	float amb[3] = { fmaxf(cur[9], 0.14f), fmaxf(cur[10], 0.14f), fmaxf(cur[11], 0.18f) };
 
@@ -1034,11 +1147,10 @@ static void sceneRender(void)
 	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_lightClr,     cur[12], cur[13], cur[14], 1.0f);
 	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr,       amb[0], amb[1], amb[2], 1.0f);
 
-	// Fond marin opaque + Terrain
-	C3D_DrawArrays(GPU_TRIANGLES, OFF_SEABED, SEABED_VERTS);
+	// Terrain complet (dessus + talus sous-marin)
 	C3D_DrawArrays(GPU_TRIANGLES, OFF_ILE, ILE_VERTS);
 
-	// Ombres : mélangées, sans écriture de profondeur, noires (alpha dans ambClr)
+	// Ombres conformes au relief
 	{
 		float bright = fmaxf(cur[12], fmaxf(cur[13], cur[14]));
 		C3D_TexBind(0, &sun_tex);
@@ -1052,10 +1164,8 @@ static void sceneRender(void)
 		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr,   amb[0], amb[1], amb[2], 1.0f);
 	}
 
-	// Arbres (une seule draw call, le balancement est fait dans le shader)
+	// Arbres + Joueur
 	C3D_DrawArrays(GPU_TRIANGLES, OFF_TREES, n_trees * TREE_VERTS);
-
-	// Joueur
 	{
 		C3D_Mtx m;
 		Mtx_Copy(&m, &camView);
@@ -1066,18 +1176,117 @@ static void sceneRender(void)
 		C3D_DrawArrays(GPU_TRIANGLES, OFF_PLAYER, n_player);
 	}
 
-	// --- Mer animée (vagues GPU + défilement UV + reflet spéculaire + semi-transparence) ---
-	{
-		C3D_TexBind(0, &water_tex);
-		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &camView);
-		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_material,  &waterMaterial);
-		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_swayU,    sinf(waterT), cosf(waterT), 0.0f, 0.0f);
-		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_swayAmp,  0.0f, 0.015f, 0.0f, 0.0f);
-		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_uvOffset, waterT * 0.035f, waterT * 0.022f, 0.0f, 0.0f);
-		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr,   amb[0] * 1.1f, amb[1] * 1.15f, amb[2] * 1.2f, 0.80f);
-		C3D_DrawArrays(GPU_TRIANGLES, OFF_SEA, SEA_VERTS);
+	// 3. --- Marquage Stencil (=1) des pixels de mer visibles (sans écrire couleur ni depth) ---
+	C3D_DepthTest(true, GPU_GREATER, (GPU_WRITEMASK)0);
+	C3D_StencilTest(true, GPU_ALWAYS, 1, 0xFF, 0xFF);
+	C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_REPLACE);
+	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &camView);
+	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_swayAmp, 0.0f, 0.0f, 0.0f, 0.0f);
+	C3D_DrawArrays(GPU_TRIANGLES, OFF_SEA, SEA_VERTS);
 
-		// Écume au rivage (va-et-vient sur la plage)
+	// 4. --- Réflexion planaire (miroir par rapport à y = WATER_Y) uniquement où stencil == 1 ---
+	C3D_StencilTest(true, GPU_EQUAL, 1, 0xFF, 0x00);
+	C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_KEEP);
+
+	C3D_Mtx reflRot, reflView;
+	Mtx_Copy(&reflRot, &camRot);
+	Mtx_Scale(&reflRot, 1.0f, -1.0f, 1.0f);
+	drawSky(&reflRot);
+
+	C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
+	C3D_FogGasMode(GPU_FOG, GPU_PLAIN_DENSITY, false);
+	C3D_TexBind(0, &pal_tex);
+	Mtx_Copy(&reflView, &camView);
+	Mtx_Translate(&reflView, 0.0f, 2.0f * WATER_Y, 0.0f, true);
+	Mtx_Scale(&reflView, 1.0f, -1.0f, 1.0f);
+
+	float lvr[3];
+	for (int i = 0; i < 3; i++)
+		lvr[i] = reflRot.r[i].x * Lw[0] + reflRot.r[i].y * Lw[1] + reflRot.r[i].z * Lw[2];
+	float Hr[3] = { lvr[0], lvr[1], lvr[2] + 1.0f };
+	normalize3(Hr);
+
+	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &reflView);
+	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_swayAmp,      0.03f, 0.0f, 0.02f, 0.0f);
+	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_lightVec,     -lvr[0], -lvr[1], -lvr[2], 0.0f);
+	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_lightHalfVec, -Hr[0],  -Hr[1],  -Hr[2],  0.0f);
+	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_lightClr,     cur[12], cur[13], cur[14], 1.0f);
+	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr,       amb[0], amb[1], amb[2], 1.0f);
+
+	// Île émergée + arbres + joueur réfléchis dans l'océan
+	C3D_DrawArrays(GPU_TRIANGLES, OFF_ILE, ILE_TOP_VERTS);
+	C3D_DrawArrays(GPU_TRIANGLES, OFF_TREES, n_trees * TREE_VERTS);
+	{
+		C3D_Mtx m;
+		Mtx_Copy(&m, &reflView);
+		float bob = 0.012f * fabsf(sinf(walkT));
+		Mtx_Translate(&m, px, py + bob, pz, true);
+		Mtx_RotateY(&m, pyaw, true);
+		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &m);
+		C3D_DrawArrays(GPU_TRIANGLES, OFF_PLAYER, n_player);
+	}
+
+	// 5. --- Surface d'eau "RTX" : Fragment Lighting + Normal Map 128x128 + Fresnel + Spéculaire ---
+	{
+		C3D_BindProgram(&wProgram);
+		C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR); // recouvre exactement stencil == 1
+
+		// Quaternion espace tangent de l'eau (N=(0,1,0), T=(1,0,0), B=(0,0,-1)) en repère vue
+		C3D_Mtx tbn;
+		Mtx_Copy(&tbn, &camRot);
+		Mtx_RotateX(&tbn, -M_PI * 0.5f, true);
+		C3D_FQuat wq = Quat_FromMtx(&tbn);
+
+		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_wProj, &projection);
+		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_wMv,   &camView);
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_wSwayU,    sinf(waterT), cosf(waterT), 0.0f, 0.0f);
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_wSwayAmp,  0.0f, 0.012f, 0.0f, 0.0f);
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_wUvOff0,   waterT * 0.030f,  waterT * 0.020f, 0.0f, 0.0f);
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_wUvOff1,  -waterT * 0.042f,  waterT * 0.033f, 0.0f, 0.0f);
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_wUvScale,  1.65f, 1.65f, 0.0f, 0.0f);
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_wQuat,     wq.x, wq.y, wq.z, wq.w);
+
+		C3D_FVec ldir = FVec4_New(lv[0], lv[1], lv[2], 0.0f);
+		C3D_LightPosition(&waterLight, &ldir);
+		C3D_LightColor(&waterLight, cur[12], cur[13], cur[14]);
+		C3D_LightEnvAmbient(&waterLightEnv, amb[0] * 0.85f, amb[1] * 0.95f, amb[2] * 1.05f);
+		C3D_LightEnvBind(&waterLightEnv);
+
+		C3D_TexBind(0, &water_tex);
+		C3D_TexBind(1, &water_norm_tex);
+
+		// Premultiplied alpha : (water * FresnelAlpha + Specular) + (1 - FresnelAlpha) * Reflection
+		C3D_TexEnv* e0 = C3D_GetTexEnv(0);
+		C3D_TexEnvInit(e0);
+		C3D_TexEnvSrc(e0, C3D_RGB,   GPU_TEXTURE0, GPU_FRAGMENT_PRIMARY_COLOR, 0);
+		C3D_TexEnvFunc(e0, C3D_RGB,  GPU_MODULATE);
+		C3D_TexEnvSrc(e0, C3D_Alpha, GPU_FRAGMENT_PRIMARY_COLOR, 0, 0);
+		C3D_TexEnvFunc(e0, C3D_Alpha, GPU_REPLACE);
+
+		C3D_TexEnv* e1 = C3D_GetTexEnv(1);
+		C3D_TexEnvInit(e1);
+		C3D_TexEnvSrc(e1, C3D_RGB,   GPU_PREVIOUS, GPU_PREVIOUS, 0);
+		C3D_TexEnvOpRgb(e1, GPU_TEVOP_RGB_SRC_COLOR, GPU_TEVOP_RGB_SRC_ALPHA, 0);
+		C3D_TexEnvFunc(e1, C3D_RGB,  GPU_MODULATE);
+		C3D_TexEnvSrc(e1, C3D_Alpha, GPU_PREVIOUS, 0, 0);
+		C3D_TexEnvFunc(e1, C3D_Alpha, GPU_REPLACE);
+
+		C3D_TexEnv* e2 = C3D_GetTexEnv(2);
+		C3D_TexEnvInit(e2);
+		C3D_TexEnvSrc(e2, C3D_RGB,   GPU_PREVIOUS, GPU_FRAGMENT_SECONDARY_COLOR, 0);
+		C3D_TexEnvFunc(e2, C3D_RGB,  GPU_ADD);
+		C3D_TexEnvSrc(e2, C3D_Alpha, GPU_PREVIOUS, 0, 0);
+		C3D_TexEnvFunc(e2, C3D_Alpha, GPU_REPLACE);
+
+		C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ONE_MINUS_SRC_ALPHA, GPU_ONE, GPU_ONE_MINUS_SRC_ALPHA);
+		C3D_DrawArrays(GPU_TRIANGLES, OFF_SEA, SEA_VERTS);
+	}
+
+	// 6. --- Écume au rivage (retour au shader simple) ---
+	C3D_BindProgram(&program);
+	setSimpleTexEnv();
+	C3D_StencilTest(false, GPU_ALWAYS, 0, 0xFF, 0x00);
+	{
 		float bright = fmaxf(cur[12], fmaxf(cur[13], cur[14]));
 		C3D_Mtx fm;
 		Mtx_Copy(&fm, &camView);
@@ -1085,12 +1294,13 @@ static void sceneRender(void)
 		Mtx_Scale(&fm, sc, 1.0f, sc);
 		C3D_TexBind(0, &sun_tex);
 		C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_COLOR);
-		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &fm);
-		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_material,  &material);
+		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_projection, &projection);
+		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView,  &fm);
+		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_material,   &material);
 		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_swayAmp,  0.0f, 0.0f, 0.0f, 0.0f);
 		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_uvOffset, 0.0f, 0.0f, 0.0f, 0.0f);
 		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_lightClr, 0.0f, 0.0f, 0.0f, 0.0f);
-		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr,   0.95f, 0.98f, 1.0f, 0.50f * (0.25f + 0.75f * bright));
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr,   0.95f, 0.98f, 1.0f, 0.45f * (0.25f + 0.75f * bright));
 		C3D_DrawArrays(GPU_TRIANGLES, OFF_FOAM, FOAM_VERTS);
 		C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
 	}
@@ -1102,7 +1312,10 @@ static void sceneExit(void)
 	C3D_TexDelete(&sky_tex);
 	C3D_TexDelete(&sun_tex);
 	C3D_TexDelete(&water_tex);
+	C3D_TexDelete(&water_norm_tex);
 	linearFree(vbo);
+	shaderProgramFree(&wProgram);
+	DVLB_Free(wshader_dvlb);
 	shaderProgramFree(&program);
 	DVLB_Free(vshader_dvlb);
 }
