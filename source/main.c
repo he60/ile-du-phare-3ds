@@ -2100,7 +2100,7 @@ int main()
 		float camTurnY = (((kHeld & KEY_B) ? 1.5f : 0.0f) - ((kHeld & KEY_X) ? 1.5f : 0.0f)) - csy * 1.8f;
 
 		float slider = wideMode ? 0.0f : osGet3DSliderState();
-		float iod = slider * (firstPerson ? 0.011f : 0.015f);
+		float iod = slider * (firstPerson ? 0.024f : 0.032f);
 
 		// Choix dynamique du thème musical façon Wind Waker (île principale / îlot / bateau / nuit)
 		int curIslet = 0;
