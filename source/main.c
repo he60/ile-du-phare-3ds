@@ -816,6 +816,23 @@ static void build_sea(void)
 #define NB_CRYSTALS 15
 #define CRYS_VERTS  24
 #define BOAT_MAX    180
+#define NB_BIRDS    10
+#define BIRD_VERTS  (NB_BIRDS * 12)
+#define NB_WAKE     16
+#define WAKE_VERTS  (NB_WAKE * 6)
+#define LH_MAX      320
+#define BEAM_VERTS  12
+
+typedef struct { float cx, cz, rad, alt, spd, ph; } Bird;
+typedef struct { float x, z, age, size; } Wake;
+static Bird   birds[NB_BIRDS];
+static Wake   wake[NB_WAKE];
+static int    wakeIdx = 0;
+static float  wakeAcc = 0.0f;
+static vertex lh_mesh[LH_MAX];
+static int    n_lh = 0;
+static vertex beam_mesh[BEAM_VERTS];
+static float  lhX = 0.0f, lhY = 0.0f, lhZ = 0.0f;
 
 static const float islet_pos[NB_ISLETS][4] = {
 	{  15.5f, -11.0f, 2.4f, 0.95f },
@@ -1068,6 +1085,86 @@ static void build_boat(void)
 	add_octa(boat_mesh, &n_boat, BOAT_MAX, 0.0f, 0.58f, 0.04f, 0.015f, 0.025f, 0.06f, 0.0f, C_RED);
 }
 
+static void init_birds_and_lh(void)
+{
+	// 10 mouettes : 5 au-dessus de l'île principale, 1 au-dessus de chaque îlot
+	for (int i = 0; i < NB_BIRDS; i++)
+	{
+		if (i < 5)
+		{
+			birds[i].cx  = (frand() - 0.5f) * 2.0f;
+			birds[i].cz  = (frand() - 0.5f) * 2.0f;
+			birds[i].rad = 2.2f + 2.4f * frand();
+			birds[i].alt = 2.0f + 1.8f * frand();
+		}
+		else
+		{
+			int id = i - 5;
+			birds[i].cx  = islet_pos[id][0];
+			birds[i].cz  = islet_pos[id][1];
+			birds[i].rad = islet_pos[id][2] + 1.2f + 1.5f * frand();
+			birds[i].alt = islet_pos[id][3] + 1.4f + 1.4f * frand();
+		}
+		birds[i].spd = (0.35f + 0.25f * frand()) * ((i & 1) ? 1.0f : -1.0f);
+		birds[i].ph  = frand() * 6.28f;
+	}
+	for (int i = 0; i < NB_WAKE; i++) wake[i].age = 99.0f;
+
+	// Phare sur l'îlot 1 (rocheux, bien visible depuis l'île principale et la mer)
+	lhX = islet_pos[1][0] + 0.55f;
+	lhZ = islet_pos[1][1] + 0.35f;
+	lhY = islet_ground(lhX, lhZ) - 0.05f;
+	n_lh = 0;
+	// Tour rayée rouge/blanc (4 étages octogonaux empilés)
+	static const float lh_h[5] = { 0.0f, 0.55f, 1.10f, 1.65f, 2.15f };
+	static const float lh_r[5] = { 0.34f, 0.29f, 0.24f, 0.20f, 0.17f };
+	static const int   lh_c[4] = { C_WHITE, C_RED, C_WHITE, C_RED };
+	const int S = 8;
+	for (int s = 0; s < 4; s++)
+	{
+		float y0 = lhY + lh_h[s], y1 = lhY + lh_h[s + 1];
+		float r0 = lh_r[s], r1 = lh_r[s + 1];
+		const float ctr[3] = { lhX, (y0 + y1) * 0.5f, lhZ };
+		for (int i = 0; i < S; i++)
+		{
+			float a0 = i * 2.0f * M_PI / S, a1 = (i + 1) * 2.0f * M_PI / S;
+			float p00[3] = { lhX + cosf(a0)*r0, y0, lhZ + sinf(a0)*r0 };
+			float p10[3] = { lhX + cosf(a1)*r0, y0, lhZ + sinf(a1)*r0 };
+			float p01[3] = { lhX + cosf(a0)*r1, y1, lhZ + sinf(a0)*r1 };
+			float p11[3] = { lhX + cosf(a1)*r1, y1, lhZ + sinf(a1)*r1 };
+			if (n_lh + 6 <= LH_MAX)
+			{
+				flat_tri(&lh_mesh[n_lh], p00, p10, p11, lh_c[s], ctr); n_lh += 3;
+				flat_tri(&lh_mesh[n_lh], p00, p11, p01, lh_c[s], ctr); n_lh += 3;
+			}
+		}
+	}
+	// Galerie + lanterne jaune + toit conique rouge
+	add_octa(lh_mesh, &n_lh, LH_MAX, lhX, lhY + 2.30f, lhZ, 0.19f, 0.18f, 0.19f, 0.0f, C_YELLOW);
+	add_octa(lh_mesh, &n_lh, LH_MAX, lhX, lhY + 2.60f, lhZ, 0.24f, 0.22f, 0.24f, 0.0f, C_RED);
+
+	// Faisceau tournant du phare : 2 quads croisés qui s'élargissent sur 14 unités le long de -Z
+	const float L = 14.0f, r0 = 0.12f, r1 = 1.65f;
+	float b1[4][3] = { {-r0, 0, 0}, {r0, 0, 0}, {r1, 0, -L}, {-r1, 0, -L} };
+	float b2[4][3] = { {0, -r0, 0}, {0, r0, 0}, {0, r1, -L}, {0, -r1, -L} };
+	const float buv[4][2] = { {0.5f, 0.5f}, {0.5f, 0.5f}, {1.0f, 0.5f}, {0.0f, 0.5f} };
+	const int bi[6] = { 0, 1, 2, 0, 2, 3 };
+	int bn = 0;
+	for (int p = 0; p < 2; p++)
+	{
+		float (*pts)[3] = (p == 0) ? b1 : b2;
+		for (int c = 0; c < 6; c++)
+		{
+			int id = bi[c];
+			vertex* v = &beam_mesh[bn++];
+			v->position[0] = pts[id][0]; v->position[1] = pts[id][1]; v->position[2] = pts[id][2];
+			v->texcoord[0] = buv[id][0]; v->texcoord[1] = buv[id][1];
+			v->normal[0] = 0; v->normal[1] = 1; v->normal[2] = 0;
+			v->sway[0] = 0; v->sway[1] = 0;
+		}
+	}
+}
+
 static void init_crystals(void)
 {
 	int n = 0;
@@ -1132,7 +1229,11 @@ static void init_crystals(void)
 #define OFF_FF      (OFF_PROPS + PROP_MAX)
 #define OFF_CRYSTAL (OFF_FF + FF_VERTS)
 #define OFF_BOAT    (OFF_CRYSTAL + CRYS_VERTS)
-#define VBO_VERTS   (OFF_BOAT + BOAT_MAX)
+#define OFF_BIRDS   (OFF_BOAT + BOAT_MAX)
+#define OFF_WAKE    (OFF_BIRDS + BIRD_VERTS)
+#define OFF_LH      (OFF_WAKE + WAKE_VERTS)
+#define OFF_BEAM    (OFF_LH + LH_MAX)
+#define VBO_VERTS   (OFF_BEAM + BEAM_VERTS)
 
 static vertex* vbo;
 
@@ -1453,6 +1554,84 @@ static void gameUpdate(float ix, float iy, float camTurnX, float camTurnY, bool 
 		}
 		GSPGPU_FlushDataCache(o, FF_VERTS * sizeof(vertex));
 	}
+
+	// Mouettes animées (vol en cercles + battement d'ailes doux)
+	{
+		vertex* o = vbo + OFF_BIRDS;
+		int n = 0;
+		for (int i = 0; i < NB_BIRDS; i++)
+		{
+			const Bird* B = &birds[i];
+			float a = waterT * B->spd + B->ph;
+			float bx = B->cx + cosf(a) * B->rad;
+			float bz = B->cz + sinf(a) * B->rad;
+			float by = B->alt + 0.25f * sinf(a * 2.0f + B->ph);
+			// Direction tangente du vol (forward) et droite (right)
+			float sgn = B->spd > 0.0f ? 1.0f : -1.0f;
+			float fx = -sinf(a) * sgn, fz = cosf(a) * sgn;
+			float rx = -fz, rz = fx;
+			float flap = 0.09f * sinf(waterT * 5.2f + B->ph * 2.0f);
+			// 4 triangles : aile gauche, aile droite (dessus + léger corps en V)
+			float nose[3] = { bx + fx * 0.14f, by,        bz + fz * 0.14f };
+			float tail[3] = { bx - fx * 0.12f, by,        bz - fz * 0.12f };
+			float wL[3]   = { bx - rx * 0.28f - fx * 0.02f, by + flap, bz - rz * 0.28f - fz * 0.02f };
+			float wR[3]   = { bx + rx * 0.28f - fx * 0.02f, by + flap, bz + rz * 0.28f - fz * 0.02f };
+			float mL[3]   = { bx - rx * 0.12f + fx * 0.03f, by + flap * 0.45f, bz - rz * 0.12f + fz * 0.03f };
+			float mR[3]   = { bx + rx * 0.12f + fx * 0.03f, by + flap * 0.45f, bz + rz * 0.12f + fz * 0.03f };
+			const float* tris[4][3] = {
+				{ nose, mL, tail }, { mL, wL, tail },
+				{ nose, tail, mR }, { mR, tail, wR },
+			};
+			for (int t = 0; t < 4; t++)
+				for (int q = 0; q < 3; q++)
+				{
+					vertex* v = &o[n++];
+					v->position[0] = tris[t][q][0]; v->position[1] = tris[t][q][1]; v->position[2] = tris[t][q][2];
+					set_uv(v, C_WHITE);
+					v->normal[0] = 0; v->normal[1] = 1; v->normal[2] = 0;
+					v->sway[0] = 0; v->sway[1] = 0;
+				}
+		}
+		GSPGPU_FlushDataCache(o, BIRD_VERTS * sizeof(vertex));
+	}
+
+	// Sillage d'écume derrière la barque quand elle avance
+	{
+		if (inBoat && boatSpd > 0.25f)
+		{
+			wakeAcc += dt * boatSpd;
+			if (wakeAcc >= 0.24f)
+			{
+				wakeAcc = 0.0f;
+				float bfx = -sinf(boatYaw), bfz = -cosf(boatYaw);
+				wake[wakeIdx].x    = boatX - bfx * 0.30f;
+				wake[wakeIdx].z    = boatZ - bfz * 0.30f;
+				wake[wakeIdx].age  = 0.0f;
+				wake[wakeIdx].size = 0.14f;
+				wakeIdx = (wakeIdx + 1) % NB_WAKE;
+			}
+		}
+		vertex* o = vbo + OFF_WAKE;
+		int n = 0;
+		const float q[6][4] = { {-1,-1,0,1}, {1,-1,1,1}, {1,1,1,0}, {-1,-1,0,1}, {1,1,1,0}, {-1,1,0,0} };
+		for (int i = 0; i < NB_WAKE; i++)
+		{
+			if (wake[i].age < 2.2f) wake[i].age += dt;
+			float life = clamp01(1.0f - wake[i].age / 2.0f);
+			float s = (life > 0.0f) ? (wake[i].size + wake[i].age * 0.22f) * life : 0.0f;
+			for (int c = 0; c < 6; c++)
+			{
+				vertex* v = &o[n++];
+				v->position[0] = wake[i].x + q[c][0] * s;
+				v->position[1] = WATER_Y + 0.014f;
+				v->position[2] = wake[i].z + q[c][1] * s;
+				v->texcoord[0] = q[c][2]; v->texcoord[1] = q[c][3];
+				v->normal[0] = 0; v->normal[1] = 1; v->normal[2] = 0;
+				v->sway[0] = 0; v->sway[1] = 0;
+			}
+		}
+		GSPGPU_FlushDataCache(o, WAKE_VERTS * sizeof(vertex));
+	}
 	(void)moving;
 }
 
@@ -1510,6 +1689,7 @@ static void sceneInit(void)
 	build_props();
 	init_fireflies();
 	build_boat();
+	init_birds_and_lh();
 	init_crystals();
 
 	vbo = (vertex*)linearAlloc(VBO_VERTS * sizeof(vertex));
@@ -1528,6 +1708,8 @@ static void sceneInit(void)
 	memcpy(vbo + OFF_PROPS,  props,  (size_t)n_props  * sizeof(vertex));
 	memcpy(vbo + OFF_CRYSTAL, crystal_mesh, sizeof(crystal_mesh));
 	memcpy(vbo + OFF_BOAT,    boat_mesh, (size_t)n_boat * sizeof(vertex));
+	memcpy(vbo + OFF_LH,      lh_mesh,   (size_t)n_lh   * sizeof(vertex));
+	memcpy(vbo + OFF_BEAM,    beam_mesh, sizeof(beam_mesh));
 	GSPGPU_FlushDataCache(vbo, VBO_VERTS * sizeof(vertex));
 
 	C3D_BufInfo* bufInfo = C3D_GetBufInfo();
@@ -1728,9 +1910,15 @@ static void sceneRender(float iod)
 	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_lightClr,     cur[12], cur[13], cur[14], 1.0f);
 	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr,       amb[0], amb[1], amb[2], 1.0f);
 
-	// Terrain complet (dessus + talus sous-marin) + Îlots lointains à l'horizon
+	// Terrain complet (dessus + talus sous-marin) + Îlots lointains + Phare
 	C3D_DrawArrays(GPU_TRIANGLES, OFF_ILE, ILE_VERTS);
 	C3D_DrawArrays(GPU_TRIANGLES, OFF_ISLETS, n_islets);
+	C3D_DrawArrays(GPU_TRIANGLES, OFF_LH, n_lh);
+
+	// Mouettes dans le ciel (sans culling pour voir dessus et dessous des ailes)
+	C3D_CullFace(GPU_CULL_NONE);
+	C3D_DrawArrays(GPU_TRIANGLES, OFF_BIRDS, BIRD_VERTS);
+	C3D_CullFace(GPU_CULL_BACK_CCW);
 
 	// Nuages 3D qui dérivent dans le ciel (éclairés par le soleil / coucher de soleil)
 	{
@@ -1831,10 +2019,14 @@ static void sceneRender(float iod)
 	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_lightClr,     cur[12], cur[13], cur[14], 1.0f);
 	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr,       amb[0], amb[1], amb[2], 1.0f);
 
-	// Île émergée + îlots + nuages + arbres + joueur réfléchis dans l'océan (sans les micro-fleurs)
+	// Île émergée + îlots + phare + mouettes + arbres réfléchis dans l'océan
 	C3D_DrawArrays(GPU_TRIANGLES, OFF_ILE, ILE_TOP_VERTS);
 	C3D_DrawArrays(GPU_TRIANGLES, OFF_ISLETS, n_islets);
+	C3D_DrawArrays(GPU_TRIANGLES, OFF_LH, n_lh);
 	C3D_DrawArrays(GPU_TRIANGLES, OFF_TREES, n_trees * TREE_VERTS);
+	C3D_CullFace(GPU_CULL_NONE);
+	C3D_DrawArrays(GPU_TRIANGLES, OFF_BIRDS, BIRD_VERTS);
+	C3D_CullFace(GPU_CULL_FRONT_CCW);
 	{
 		C3D_Mtx cm;
 		Mtx_Copy(&cm, &reflRot);
@@ -1946,7 +2138,12 @@ static void sceneRender(float iod)
 		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr,   0.95f, 0.98f, 1.0f, 0.45f * (0.25f + 0.75f * bright));
 		C3D_DrawArrays(GPU_TRIANGLES, OFF_FOAM, FOAM_VERTS);
 
-		// Lucioles + halos lumineux des cristaux (mélange additif)
+		// Sillage d'écume derrière la barque
+		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &camView);
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, 0.96f, 0.99f, 1.0f, 0.65f * (0.30f + 0.70f * bright));
+		C3D_DrawArrays(GPU_TRIANGLES, OFF_WAKE, WAKE_VERTS);
+
+		// Lucioles + halos lumineux des cristaux + phare la nuit (mélange additif)
 		C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE, GPU_SRC_ALPHA, GPU_ONE);
 		float ffVis = clamp01((0.10f - sunElev) * 6.0f);
 		if (ffVis > 0.0f)
@@ -1954,6 +2151,30 @@ static void sceneRender(float iod)
 			C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &camView);
 			C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, 0.78f, 1.0f, 0.32f, 0.95f * ffVis);
 			C3D_DrawArrays(GPU_TRIANGLES, OFF_FF, FF_VERTS);
+
+			// Faisceau tournant du phare + halo doré de sa lanterne (visible de tout l'archipel la nuit !)
+			C3D_Mtx lhm;
+			Mtx_Copy(&lhm, &camView);
+			Mtx_Translate(&lhm, lhX, lhY + 2.30f, lhZ, true);
+			Mtx_RotateY(&lhm, waterT * 0.55f, true);
+			Mtx_RotateX(&lhm, -0.06f, true);
+			C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &lhm);
+			C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, 1.0f, 0.88f, 0.45f, 0.42f * ffVis);
+			C3D_DrawArrays(GPU_TRIANGLES, OFF_BEAM, BEAM_VERTS);
+
+			float vx = camView.r[0].x * lhX + camView.r[0].y * (lhY + 2.30f) + camView.r[0].z * lhZ + camView.r[0].w;
+			float vy2 = camView.r[1].x * lhX + camView.r[1].y * (lhY + 2.30f) + camView.r[1].z * lhZ + camView.r[1].w;
+			float vz = camView.r[2].x * lhX + camView.r[2].y * (lhY + 2.30f) + camView.r[2].z * lhZ + camView.r[2].w;
+			if (vz < -0.1f)
+			{
+				C3D_Mtx gm;
+				Mtx_Identity(&gm);
+				Mtx_Translate(&gm, vx, vy2, vz, true);
+				Mtx_Scale(&gm, 0.085f, 0.085f, 1.0f);
+				C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &gm);
+				C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, 1.0f, 0.90f, 0.48f, 0.90f * ffVis);
+				C3D_DrawArrays(GPU_TRIANGLES, OFF_SUN, SUN_VERTS);
+			}
 		}
 		// Halos autour des cristaux + flash lors de la collecte
 		bool isNight = sunElev < 0.08f;
