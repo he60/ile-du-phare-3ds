@@ -1102,9 +1102,10 @@ static float Lw[3] = { 0, 1, 0 };     // direction VERS la lumière (monde)
 static float starYaw = 0.0f, swayT = 0.0f, waterT = 0.0f, cloudYaw = 0.0f;
 
 // ---------- Joueur et caméra ----------
-static float px = 0.0f, pz = 0.0f, py = 0.0f, pyaw = 0.0f, walkT = 0.0f;
-static float camYaw = 0.0f;
-#define CAM_PITCH 0.55f
+static float px = 0.0f, pz = 0.0f, py = 0.0f, vy = 0.0f, pyaw = 0.0f, walkT = 0.0f;
+static bool  onGround = true;
+static float camYaw = 0.0f, camPitch = 0.45f;
+static bool  firstPerson = false;
 #define CAM_DIST  1.7f
 static C3D_Mtx camRot, camView;
 
@@ -1135,21 +1136,23 @@ static void sceneUpdate(float speed)
 	normalize3(Lw);
 }
 
-static void gameUpdate(float ix, float iy, float camTurn, bool run)
+static void gameUpdate(float ix, float iy, float camTurnX, float camTurnY, bool run, bool jump)
 {
-	camYaw += camTurn * dt;
+	camYaw   += camTurnX * dt;
+	camPitch += camTurnY * dt;
+	float minP = firstPerson ? -1.10f : 0.04f;
+	float maxP = firstPerson ?  1.10f : 1.20f;
+	if (camPitch < minP) camPitch = minP;
+	if (camPitch > maxP) camPitch = maxP;
 
-	// Caméra : matrice de rotation seule (ciel) et matrice complète (monde)
+	// Caméra : matrice de rotation seule (ciel)
 	Mtx_Identity(&camRot);
-	Mtx_RotateX(&camRot, CAM_PITCH, true);
+	Mtx_RotateX(&camRot, camPitch, true);
 	Mtx_RotateY(&camRot, camYaw, true);
 
-	// Direction avant / droite du joueur dans le monde, d'après la caméra (transposée de la rotation)
-	float fx = -camRot.r[2].x, fz = -camRot.r[2].z;
-	float rx =  camRot.r[0].x, rz =  camRot.r[0].z;
-	float fl = sqrtf(fx * fx + fz * fz), rl = sqrtf(rx * rx + rz * rz);
-	if (fl > 1e-4f) { fx /= fl; fz /= fl; }
-	if (rl > 1e-4f) { rx /= rl; rz /= rl; }
+	// Direction avant / droite horizontale d'après camYaw (stable même en regardant au zénith)
+	float fx = sinf(camYaw), fz = -cosf(camYaw);
+	float rx = cosf(camYaw), rz =  sinf(camYaw);
 
 	float mx = rx * ix + fx * iy, mz = rz * ix + fz * iy;
 	float mag = sqrtf(mx * mx + mz * mz);
@@ -1157,24 +1160,41 @@ static void gameUpdate(float ix, float iy, float camTurn, bool run)
 	if (moving)
 	{
 		if (mag > 1.0f) { mx /= mag; mz /= mag; mag = 1.0f; }
-		float spd = (run ? 0.9f : 0.45f) * dt;
+		float spd = (run ? 0.95f : 0.48f) * dt;
 		float nx = px + mx * spd, nz = pz + mz * spd;
 		if (walkable(nx, pz)) px = nx;
 		if (walkable(px, nz)) pz = nz;
 
-		float target = atan2f(-mx, -mz), d = target - pyaw;
+		float target = firstPerson ? -camYaw : atan2f(-mx, -mz);
+		float d = target - pyaw;
 		while (d >  M_PI) d -= 2.0f * M_PI;
 		while (d < -M_PI) d += 2.0f * M_PI;
 		pyaw += d * clamp01(dt * 12.0f);
-		walkT += dt * (run ? 14.0f : 9.0f);
+		if (onGround) walkT += dt * (run ? 14.0f : 9.0f);
 	}
-	py = ground(px, pz);
 
+	// Saut et gravité
+	if (jump && onGround) { vy = 1.65f; onGround = false; }
+	vy -= 5.2f * dt;
+	py += vy * dt;
+	float gy = ground(px, pz);
+	if (py <= gy) { py = gy; vy = 0.0f; onGround = true; }
+
+	float bob = onGround ? (0.010f * fabsf(sinf(walkT))) : 0.0f;
 	Mtx_Identity(&camView);
-	Mtx_Translate(&camView, 0.0f, 0.0f, -CAM_DIST, true);
-	Mtx_RotateX(&camView, CAM_PITCH, true);
-	Mtx_RotateY(&camView, camYaw, true);
-	Mtx_Translate(&camView, -px, -(py + 0.12f), -pz, true);
+	if (!firstPerson)
+	{
+		Mtx_Translate(&camView, 0.0f, 0.0f, -CAM_DIST, true);
+		Mtx_RotateX(&camView, camPitch, true);
+		Mtx_RotateY(&camView, camYaw, true);
+		Mtx_Translate(&camView, -px, -(py + 0.14f), -pz, true);
+	}
+	else
+	{
+		Mtx_RotateX(&camView, camPitch, true);
+		Mtx_RotateY(&camView, camYaw, true);
+		Mtx_Translate(&camView, -px, -(py + 0.21f + bob), -pz, true);
+	}
 
 	// Ombres : 8 arbres par frame (la lumière change lentement), joueur à chaque frame
 	static int sh_next = 0;
@@ -1426,7 +1446,7 @@ static void drawSky(const C3D_Mtx* rot)
 static void sceneRender(float iod)
 {
 	if (iod != 0.0f)
-		Mtx_PerspStereoTilt(&projection, C3D_AngleFromDegrees(80.0f), C3D_AspectRatioTop, 0.1f, 200.0f, iod, CAM_DIST, false);
+		Mtx_PerspStereoTilt(&projection, C3D_AngleFromDegrees(80.0f), C3D_AspectRatioTop, 0.1f, 200.0f, iod, firstPerson ? 1.0f : CAM_DIST, false);
 	else
 		Mtx_PerspTilt(&projection, C3D_AngleFromDegrees(80.0f), C3D_AspectRatioTop, 0.1f, 200.0f, false);
 
@@ -1499,15 +1519,16 @@ static void sceneRender(float iod)
 		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr,   amb[0], amb[1], amb[2], 1.0f);
 	}
 
-	// Arbres + Décor (rochers/buissons/fleurs -> sans culling pour les brins plats) + Joueur
+	// Arbres + Décor (rochers/buissons/fleurs -> sans culling pour les brins plats) + Joueur (masqué en 1re personne)
 	C3D_DrawArrays(GPU_TRIANGLES, OFF_TREES, n_trees * TREE_VERTS);
 	C3D_CullFace(GPU_CULL_NONE);
 	C3D_DrawArrays(GPU_TRIANGLES, OFF_PROPS, n_props);
 	C3D_CullFace(GPU_CULL_BACK_CCW);
+	if (!firstPerson)
 	{
 		C3D_Mtx m;
 		Mtx_Copy(&m, &camView);
-		float bob = 0.012f * fabsf(sinf(walkT));
+		float bob = onGround ? (0.012f * fabsf(sinf(walkT))) : 0.0f;
 		Mtx_Translate(&m, px, py + bob, pz, true);
 		Mtx_RotateY(&m, pyaw, true);
 		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &m);
@@ -1714,10 +1735,28 @@ int main()
 		hidScanInput();
 		u32 kDown = hidKeysDown(), kHeld = hidKeysHeld();
 		if (kDown & KEY_START) break;
-		if (kDown & KEY_A) paused = !paused;
 
-		// Bouton X : bascule entre 3D stéréoscopique et mode Wide 800x240 (2D haute netteté)
-		if (kDown & KEY_X)
+		bool toggleWide = false;
+		if (kDown & KEY_SELECT)
+		{
+			firstPerson = !firstPerson;
+			camPitch = firstPerson ? 0.05f : 0.45f;
+		}
+		// 3 boutons tactiles en bas de l'écran inférieur (y >= 168)
+		if (kDown & KEY_TOUCH)
+		{
+			touchPosition tp;
+			hidTouchRead(&tp);
+			if (tp.py >= 160)
+			{
+				if (tp.px < 107)      paused = !paused;
+				else if (tp.px < 213) toggleWide = true;
+				else { firstPerson = !firstPerson; camPitch = firstPerson ? 0.05f : 0.45f; }
+			}
+		}
+
+		// Bascule entre 3D stéréoscopique et mode Wide 800x240 (bouton tactile)
+		if (toggleWide)
 		{
 			wideMode = !wideMode;
 			C3D_RenderTargetDelete(targetLeft);
@@ -1749,12 +1788,19 @@ int main()
 		}
 		float speed = (kHeld & KEY_DRIGHT) ? 10.0f : ((kHeld & KEY_DLEFT) ? -10.0f : 1.0f);
 
-		circlePosition cp;
+		circlePosition cp, cs;
 		hidCircleRead(&cp);
+		hidCstickRead(&cs);
 		float ix = cp.dx / 156.0f, iy = cp.dy / 156.0f;
 		if (fabsf(ix) < 0.12f) ix = 0;
 		if (fabsf(iy) < 0.12f) iy = 0;
-		float camTurn = ((kHeld & KEY_R) ? 1.6f : 0.0f) - ((kHeld & KEY_L) ? 1.6f : 0.0f);
+
+		// Caméra : ABXY (Y/A = gauche/droite, X/B = haut/bas) + C-Stick sur New 3DS
+		float csx = cs.dx / 140.0f, csy = cs.dy / 140.0f;
+		if (fabsf(csx) < 0.15f) csx = 0;
+		if (fabsf(csy) < 0.15f) csy = 0;
+		float camTurnX = (((kHeld & KEY_A) ? 1.8f : 0.0f) - ((kHeld & KEY_Y) ? 1.8f : 0.0f)) + csx * 2.2f;
+		float camTurnY = (((kHeld & KEY_B) ? 1.5f : 0.0f) - ((kHeld & KEY_X) ? 1.5f : 0.0f)) - csy * 1.8f;
 
 		float slider = wideMode ? 0.0f : osGet3DSliderState();
 		float iod = slider * 0.14f;
@@ -1763,7 +1809,7 @@ int main()
 			// Après FrameBegin : le GPU a fini la frame précédente, on peut réécrire textures et vertices dynamiques
 			if (satDirty) { fillPalTexture(&pal_tex); fillWaterTexture(&water_tex); }
 			sceneUpdate(speed);
-			gameUpdate(ix, iy, camTurn, (kHeld & KEY_B) != 0);
+			gameUpdate(ix, iy, camTurnX, camTurnY, (kHeld & KEY_R) != 0, (kDown & KEY_L) != 0);
 
 			C3D_RenderTargetClear(targetLeft, C3D_CLEAR_ALL, clearColor, 0);
 			C3D_FrameDrawOn(targetLeft);
@@ -1785,11 +1831,15 @@ int main()
 			printf("\x1b[3;1HGPU:    %6.2f%%\x1b[K", C3D_GetDrawingTime() * 6.0f);
 			printf("\x1b[4;1HCmdBuf: %6.2f%%\x1b[K", C3D_GetCmdBufUsage() * 100.0f);
 			printf("\x1b[6;1HHeure:  %02d:%02d%s\x1b[K", (int)(tod * 24.0f), (int)(tod * 1440.0f) % 60, paused ? " (pause)" : "");
-			printf("\x1b[7;1HMode:   %s\x1b[K", wideMode ? "WIDE 800x240" : (iod > 0.0f ? "3D Stereo" : "2D 400x240"));
-			printf("\x1b[9;1HPad: marcher   B: courir   L/R: camera");
-			printf("\x1b[10;1HA: pause heure   Gauche/Droite: x10");
-			printf("\x1b[11;1HHaut/Bas: sat (%.2f)   X: 3D/Wide\x1b[K", sat);
+			printf("\x1b[7;1HMode:   %s | %s\x1b[K", wideMode ? "WIDE" : (iod > 0.0f ? "3D" : "2D"), firstPerson ? "1re pers" : "3e pers");
+			printf("\x1b[9;1HPad: marcher   R: courir   L: sauter");
+			printf("\x1b[10;1HABXY / C-Stick: camera   SELECT: 1P/3P");
+			printf("\x1b[11;1HD-Pad G/D: heure x10  H/B: sat (%.2f)\x1b[K", sat);
 			printf("\x1b[12;1HSTART: quitter");
+			printf("\x1b[23;1H+-----------+-----------+-----------+");
+			printf("\x1b[24;1H|  %s  |  %s  |  %s  |",
+			       paused ? "REPREND" : " PAUSE ", wideMode ? "3D/2D  " : " WIDE  ", firstPerson ? "3e PERS" : "1rePERS");
+			printf("\x1b[25;1H+-----------+-----------+-----------+");
 			frames = 0; lastPrint = now;
 		}
 	}
