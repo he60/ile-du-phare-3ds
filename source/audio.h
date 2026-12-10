@@ -20,3 +20,6 @@ void audioPlayJump(void);
 void audioPlayCrystal(bool lunar);
 void audioPlaySplash(void);
 void audioPlayWin(void);
+void audioPlayAttack(void);
+void audioPlayHit(void);
+void audioPlayHurt(void);

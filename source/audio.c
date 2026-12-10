@@ -105,6 +105,24 @@ void audioPlayWin(void)
 		addSfx(SFX_TONE, notes[i], notes[i], 0.45f, 0.24f, (i - 2) * 0.2f, i * 0.10f);
 }
 
+void audioPlayAttack(void)
+{
+	addSfx(SFX_NOISE, 900.0f, 300.0f, 0.10f, 0.18f, 0.0f, 0.0f);
+	addSfx(SFX_TONE,  660.0f, 320.0f, 0.14f, 0.22f, 0.0f, 0.0f);
+}
+
+void audioPlayHit(void)
+{
+	addSfx(SFX_NOISE, 400.0f, 120.0f, 0.12f, 0.28f, 0.0f, 0.0f);
+	addSfx(SFX_TONE,  440.0f, 880.0f, 0.12f, 0.22f, 0.0f, 0.02f);
+}
+
+void audioPlayHurt(void)
+{
+	addSfx(SFX_TONE, 240.0f, 95.0f, 0.25f, 0.28f, 0.0f, 0.0f);
+	addSfx(SFX_NOISE, 300.0f, 100.0f, 0.18f, 0.22f, 0.0f, 0.0f);
+}
+
 static void resetMidiTrack(MusicTrack trk)
 {
 	if (!g_tsf) return;

@@ -161,6 +161,15 @@ void bottomInit(GroundFn gfn, float waterY)
 	bakeMap(mapArch, gfn, waterY, 25.0f);
 }
 
+static void drawHeart(u8* fb, int x, int y, bool full)
+{
+	static const u8 h[7] = { 0x36, 0x7F, 0x7F, 0x7F, 0x3E, 0x1C, 0x08 };
+	u8 r = full ? 240 : 55, g = full ? 45 : 40, b = full ? 65 : 55;
+	for (int row = 0; row < 7; row++)
+		for (int col = 0; col < 7; col++)
+			if (h[row] & (1 << col)) putpx(fb, x + col, y + row, r, g, b);
+}
+
 static void drawButton(u8* fb, int x, int y, int w, int h, const char* label, bool active)
 {
 	u8 bgR = active ? 46 : 26, bgG = active ? 110 : 38, bgB = active ? 148 : 58;
@@ -274,8 +283,11 @@ void bottomDraw(const BottomState* st)
 		drawText(fb, 14, 40, "ARCHIPEL TERMINE!", 120, 255, 130);
 	else
 	{
-		snprintf(buf, sizeof(buf), "TEMPS  %02d:%02d", (int)st->playTimer / 60, (int)st->playTimer % 60);
-		drawText(fb, 14, 40, buf, 220, 230, 245);
+		// Cœurs de vie à gauche + chrono à droite
+		for (int i = 0; i < st->maxHp; i++)
+			drawHeart(fb, 14 + i * 10, 40, i < st->hp);
+		snprintf(buf, sizeof(buf), "%02d:%02d", (int)st->playTimer / 60, (int)st->playTimer % 60);
+		drawText(fb, 94, 40, buf, 220, 230, 245);
 	}
 
 	// Heure + icône soleil / lune
@@ -327,7 +339,7 @@ void bottomDraw(const BottomState* st)
 	else
 	{
 		drawText(fb, 14, 132, "L: SAUT / PLANE", 170, 195, 220);
-		drawText(fb, 14, 143, "R: COURIR", 170, 195, 220);
+		drawText(fb, 14, 143, "R: ATTAQUE / COUR", 170, 195, 220);
 		drawText(fb, 14, 154, "ABXY: CAMERA", 170, 195, 220);
 	}
 	if (st->questHint)

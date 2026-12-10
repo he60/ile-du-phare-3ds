@@ -13,7 +13,7 @@ typedef struct
 	const char* dlgLine3;
 	const char* questHint;
 	float tod, sat, playTimer, bestTime;
-	int   crystalsGot, crystalsTotal;
+	int   crystalsGot, crystalsTotal, hp, maxHp;
 	bool  gameWon;
 	int   fps;
 	float cpu, gpu, cmd;

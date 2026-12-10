@@ -910,6 +910,19 @@ static void build_sea(void)
 #define WAKE_VERTS  (NB_WAKE * 6)
 #define LH_MAX      680
 #define BEAM_VERTS  12
+#define NB_ENEMIES  8
+#define ENEMY_VERTS 72
+#define RING_VERTS  6
+#define PLAYER_MAX_HP 5
+
+typedef struct { float x, y, z, hx, hz, vx, vz, ph; int hp, maxHp; float hitT, popT; bool alive; } Enemy;
+static Enemy  enemies[NB_ENEMIES];
+static vertex enemy_mesh[ENEMY_VERTS];
+static int    n_enemy_v = 0;
+static vertex ring_mesh[RING_VERTS];
+static int    playerHp = PLAYER_MAX_HP;
+static float  invulnT = 0.0f, atkT = 0.0f, atkCd = 0.0f;
+static float  kbX = 0.0f, kbZ = 0.0f;
 
 typedef struct { float cx, cz, rad, alt, spd, ph; } Bird;
 typedef struct { float x, z, age, size; } Wake;
@@ -1301,6 +1314,49 @@ static void init_birds_and_lh(void)
 	}
 }
 
+static void init_enemies(void)
+{
+	// Modèle 3D d'une Ombre Corrompue : corps octaédrique sombre + 2 yeux rouges
+	n_enemy_v = 0;
+	add_octa(enemy_mesh, &n_enemy_v, ENEMY_VERTS, 0.0f, 0.13f, 0.0f, 0.11f, 0.15f, 0.11f, 0.0f, C_DEEP);
+	add_octa(enemy_mesh, &n_enemy_v, ENEMY_VERTS, -0.045f, 0.17f, -0.09f, 0.025f, 0.025f, 0.025f, 0.0f, C_RED);
+	add_octa(enemy_mesh, &n_enemy_v, ENEMY_VERTS,  0.045f, 0.17f, -0.09f, 0.025f, 0.025f, 0.025f, 0.0f, C_RED);
+
+	// Anneau d'attaque horizontal (plan XZ, -1..1)
+	const float q[6][4] = { {-1,-1,0,1}, {1,-1,1,1}, {1,1,1,0}, {-1,-1,0,1}, {1,1,1,0}, {-1,1,0,0} };
+	for (int i = 0; i < 6; i++)
+	{
+		ring_mesh[i].position[0] = q[i][0]; ring_mesh[i].position[1] = 0.0f; ring_mesh[i].position[2] = q[i][1];
+		ring_mesh[i].texcoord[0] = q[i][2]; ring_mesh[i].texcoord[1] = q[i][3];
+		ring_mesh[i].normal[0] = 0; ring_mesh[i].normal[1] = 1; ring_mesh[i].normal[2] = 0;
+		ring_mesh[i].sway[0] = 0; ring_mesh[i].sway[1] = 0;
+	}
+
+	// 8 Ombres : 2 sur l'île principale (loin du village) + 6 sur les îlots
+	static const float epos[NB_ENEMIES][3] = {
+		{  1.20f, -0.95f, 2 },
+		{ -1.35f, -0.60f, 2 },
+		{  15.5f, -10.2f, 2 }, // îlot 0 (Ruines)
+		{ -16.2f,  -8.2f, 3 }, // îlot 1 (Phare)
+		{ -17.4f,  -9.0f, 3 }, // îlot 1 (Phare)
+		{  -8.6f,  16.2f, 2 }, // îlot 2
+		{  18.5f,  12.6f, 3 }, // îlot 3 (Volcan)
+		{  -2.2f, -21.5f, 3 }, // îlot 4
+	};
+	playerHp = PLAYER_MAX_HP; invulnT = 0.0f; atkT = 0.0f; atkCd = 0.0f; kbX = kbZ = 0.0f;
+	for (int i = 0; i < NB_ENEMIES; i++)
+	{
+		enemies[i].x = enemies[i].hx = epos[i][0];
+		enemies[i].z = enemies[i].hz = epos[i][1];
+		enemies[i].y = world_ground(epos[i][0], epos[i][1]);
+		enemies[i].vx = enemies[i].vz = 0.0f;
+		enemies[i].ph = i * 1.3f;
+		enemies[i].hp = enemies[i].maxHp = (int)epos[i][2];
+		enemies[i].hitT = enemies[i].popT = 0.0f;
+		enemies[i].alive = true;
+	}
+}
+
 static void init_crystals(void)
 {
 	int n = 0;
@@ -1369,7 +1425,9 @@ static void init_crystals(void)
 #define OFF_WAKE    (OFF_BIRDS + BIRD_VERTS)
 #define OFF_LH      (OFF_WAKE + WAKE_VERTS)
 #define OFF_BEAM    (OFF_LH + LH_MAX)
-#define VBO_VERTS   (OFF_BEAM + BEAM_VERTS)
+#define OFF_ENEMY   (OFF_BEAM + BEAM_VERTS)
+#define OFF_RING    (OFF_ENEMY + ENEMY_VERTS)
+#define VBO_VERTS   (OFF_RING + RING_VERTS)
 
 static vertex* vbo;
 
@@ -1496,7 +1554,7 @@ static void sceneUpdate(float speed)
 	normalize3(Lw);
 }
 
-static void gameUpdate(float ix, float iy, float camTurnX, float camTurnY, bool run, bool jumpDown, bool jumpHeld)
+static void gameUpdate(float ix, float iy, float camTurnX, float camTurnY, bool run, bool jumpDown, bool jumpHeld, bool atkDown)
 {
 	if (dlgTimer > 0.0f) dlgTimer = fmaxf(0.0f, dlgTimer - dt);
 
@@ -1557,6 +1615,7 @@ static void gameUpdate(float ix, float iy, float camTurnX, float camTurnY, bool 
 	// Bouton L : parler au Gardien, rallumer le Phare, monter/débarquer de la barque, ou sauter
 	if (jumpDown && nearNpc)
 	{
+		playerHp = PLAYER_MAX_HP; // Le Gardien soigne tes cœurs !
 		audioPlayCrystal(false);
 		if (lhLit)
 			showDialog("GARDIEN : BRAVO ! LE GRAND PHARE BRILLE", "A NOUVEAU SUR TOUT L'ARCHIPEL !", "EXPLORE LIBREMENT OU BAT TON RECORD !");
@@ -1660,6 +1719,87 @@ static void gameUpdate(float ix, float iy, float camTurnX, float camTurnY, bool 
 		if (py <= gy) { py = gy; vy = 0.0f; onGround = true; }
 	}
 
+	// Attaque Onde Solaire (bouton R / ZL / ZR à pied)
+	if (invulnT > 0.0f) invulnT = fmaxf(0.0f, invulnT - dt);
+	if (atkCd   > 0.0f) atkCd   = fmaxf(0.0f, atkCd - dt);
+	if (atkT    > 0.0f) atkT    = fmaxf(0.0f, atkT - dt);
+	if (!inBoat && atkDown && atkCd <= 0.0f)
+	{
+		atkT  = 0.28f;
+		atkCd = 0.45f;
+		audioPlayAttack();
+		for (int i = 0; i < NB_ENEMIES; i++)
+		{
+			Enemy* E = &enemies[i];
+			if (!E->alive) continue;
+			float dx = E->x - px, dz = E->z - pz, d2 = dx * dx + dz * dz;
+			if (d2 < 0.95f * 0.95f)
+			{
+				E->hp--;
+				E->hitT = 0.25f;
+				float d = sqrtf(d2) + 0.01f;
+				E->vx = (dx / d) * 2.8f;
+				E->vz = (dz / d) * 2.8f;
+				audioPlayHit();
+				if (E->hp <= 0) { E->alive = false; E->popT = 1.0f; }
+			}
+		}
+	}
+
+	// Recul (knockback) si touché par un ennemi
+	if (!inBoat && (fabsf(kbX) > 0.02f || fabsf(kbZ) > 0.02f))
+	{
+		float nx = px + kbX * dt, nz = pz + kbZ * dt;
+		if (walkable(nx, pz)) px = nx;
+		if (walkable(px, nz)) pz = nz;
+		kbX *= fmaxf(0.0f, 1.0f - dt * 7.0f);
+		kbZ *= fmaxf(0.0f, 1.0f - dt * 7.0f);
+	}
+
+	// IA des Ombres Corrompues (patrouille + poursuite + dégâts)
+	for (int i = 0; i < NB_ENEMIES; i++)
+	{
+		Enemy* E = &enemies[i];
+		if (E->hitT > 0.0f) E->hitT = fmaxf(0.0f, E->hitT - dt);
+		if (E->popT > 0.0f) E->popT = fmaxf(0.0f, E->popT - dt * 2.4f);
+		if (!E->alive) continue;
+
+		float dx = px - E->x, dz = pz - E->z;
+		float dist = sqrtf(dx * dx + dz * dz);
+		float tx = E->hx + cosf(waterT * 0.6f + E->ph) * 0.55f;
+		float tz = E->hz + sinf(waterT * 0.5f + E->ph) * 0.55f;
+		float spd = 0.35f;
+		if (!inBoat && dist < 2.2f) { tx = px; tz = pz; spd = 0.52f; } // Poursuite !
+
+		float mdx = tx - E->x, mdz = tz - E->z;
+		float md = sqrtf(mdx * mdx + mdz * mdz);
+		float mvx = (md > 0.05f) ? (mdx / md) * spd : 0.0f;
+		float mvz = (md > 0.05f) ? (mdz / md) * spd : 0.0f;
+		float nx = E->x + (mvx + E->vx) * dt, nz = E->z + (mvz + E->vz) * dt;
+		if (walkable(nx, E->z)) E->x = nx;
+		if (walkable(E->x, nz)) E->z = nz;
+		E->vx *= fmaxf(0.0f, 1.0f - dt * 6.0f);
+		E->vz *= fmaxf(0.0f, 1.0f - dt * 6.0f);
+		E->y = world_ground(E->x, E->z);
+
+		// Contact avec le joueur -> perte d'un cœur + recul
+		if (!inBoat && invulnT <= 0.0f && dist < 0.24f && fabsf(py - E->y) < 0.30f)
+		{
+			playerHp--;
+			invulnT = 1.2f;
+			audioPlayHurt();
+			float id = dist + 0.01f;
+			kbX = (dx / id) * 2.4f; kbZ = (dz / id) * 2.4f;
+			if (playerHp <= 0)
+			{
+				playerHp = PLAYER_MAX_HP;
+				px = 0.0f; pz = 1.2f; py = world_ground(px, pz);
+				kbX = kbZ = 0.0f;
+				showDialog("TU T'ES EVANOUI !", "LE GARDIEN T'A RAMENE AU VILLAGE.", "UTILISE R POUR REPEL LES OMBRES !");
+			}
+		}
+	}
+
 	// Collecte des cristaux + chrono
 	if (!gameWon) playTimer += dt;
 	bool isNight = sunElev < 0.08f;
@@ -1674,6 +1814,7 @@ static void gameUpdate(float ix, float iy, float camTurnX, float camTurnY, bool 
 			crystals[i].got = true;
 			crystals[i].popT = 1.0f;
 			crystalsGot++;
+			if (playerHp < PLAYER_MAX_HP) playerHp++;
 			audioPlayCrystal(crystals[i].nightOnly);
 			if (crystalsGot >= NB_CRYSTALS && !lhLit)
 				showDialog("15/15 CRISTAUX REUNIS !", "VA AU GRAND PHARE (ILOT NORD-OUEST)", "ET APPUIE SUR L POUR LE RALLUMER !");
@@ -1881,6 +2022,7 @@ static void sceneInit(void)
 	init_fireflies();
 	build_boat();
 	init_birds_and_lh();
+	init_enemies();
 	init_crystals();
 
 	vbo = (vertex*)linearAlloc(VBO_VERTS * sizeof(vertex));
@@ -1901,6 +2043,8 @@ static void sceneInit(void)
 	memcpy(vbo + OFF_BOAT,    boat_mesh, (size_t)n_boat * sizeof(vertex));
 	memcpy(vbo + OFF_LH,      lh_mesh,   (size_t)n_lh   * sizeof(vertex));
 	memcpy(vbo + OFF_BEAM,    beam_mesh, sizeof(beam_mesh));
+	memcpy(vbo + OFF_ENEMY,   enemy_mesh, (size_t)n_enemy_v * sizeof(vertex));
+	memcpy(vbo + OFF_RING,    ring_mesh,  sizeof(ring_mesh));
 	GSPGPU_FlushDataCache(vbo, VBO_VERTS * sizeof(vertex));
 
 	C3D_BufInfo* bufInfo = C3D_GetBufInfo();
@@ -2168,8 +2312,25 @@ static void sceneRender(float iod)
 		C3D_DrawArrays(GPU_TRIANGLES, OFF_BOAT, n_boat);
 	}
 
-	// Cristaux lumineux
+	// Cristaux lumineux + Ombres Corrompues (ennemis)
 	drawCrystals(&camView, amb);
+	for (int i = 0; i < NB_ENEMIES; i++)
+	{
+		const Enemy* E = &enemies[i];
+		if (!E->alive) continue;
+		C3D_Mtx em;
+		Mtx_Copy(&em, &camView);
+		float hop = 0.05f * fabsf(sinf(waterT * 3.0f + E->ph));
+		Mtx_Translate(&em, E->x, E->y + hop, E->z, true);
+		Mtx_RotateY(&em, atan2f(-(px - E->x), -(pz - E->z)), true);
+		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &em);
+		if (E->hitT > 0.0f)
+			C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, 1.0f, 1.0f, 1.0f, 1.0f);
+		else
+			C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, 0.25f, 0.08f, 0.35f, 1.0f);
+		C3D_DrawArrays(GPU_TRIANGLES, OFF_ENEMY, n_enemy_v);
+	}
+	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, amb[0], amb[1], amb[2], 1.0f);
 
 	// 3. --- Marquage Stencil (=1) avec un simple disque de 24 triangles (ultra léger GPU) ---
 	C3D_CullFace(GPU_CULL_NONE);
@@ -2416,6 +2577,33 @@ static void sceneRender(float iod)
 				C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, 0.25f, 0.95f, 1.0f, al);
 			C3D_DrawArrays(GPU_TRIANGLES, OFF_SUN, SUN_VERTS);
 		}
+		// Onde Solaire d'attaque (anneau doré en expansion autour du joueur)
+		if (atkT > 0.0f)
+		{
+			float p = 1.0f - (atkT / 0.28f);
+			float r = 0.20f + p * 0.95f;
+			C3D_Mtx rm;
+			Mtx_Copy(&rm, &camView);
+			Mtx_Translate(&rm, px, py + 0.11f, pz, true);
+			Mtx_Scale(&rm, r, 1.0f, r);
+			C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &rm);
+			C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, 1.0f, 0.85f, 0.25f, (1.0f - p) * 0.95f);
+			C3D_DrawArrays(GPU_TRIANGLES, OFF_RING, RING_VERTS);
+		}
+		// Flash d'explosion des ennemis vaincus
+		for (int i = 0; i < NB_ENEMIES; i++)
+		{
+			if (enemies[i].popT <= 0.0f) continue;
+			float vx = camView.r[0].x * enemies[i].x + camView.r[0].y * (enemies[i].y + 0.15f) + camView.r[0].z * enemies[i].z + camView.r[0].w;
+			float vy2 = camView.r[1].x * enemies[i].x + camView.r[1].y * (enemies[i].y + 0.15f) + camView.r[1].z * enemies[i].z + camView.r[1].w;
+			float vz = camView.r[2].x * enemies[i].x + camView.r[2].y * (enemies[i].y + 0.15f) + camView.r[2].z * enemies[i].z + camView.r[2].w;
+			if (vz > -0.1f) continue;
+			float sc = 0.025f + 0.085f * (1.0f - enemies[i].popT);
+			C3D_Mtx bm; Mtx_Identity(&bm); Mtx_Translate(&bm, vx, vy2, vz, true); Mtx_Scale(&bm, sc, sc, 1.0f);
+			C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &bm);
+			C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, 1.0f, 0.35f, 0.85f, enemies[i].popT);
+			C3D_DrawArrays(GPU_TRIANGLES, OFF_SUN, SUN_VERTS);
+		}
 		C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
 		C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
 	}
@@ -2589,7 +2777,7 @@ int main()
 			// Après FrameBegin : le GPU a fini la frame précédente, on peut réécrire textures et vertices dynamiques
 			if (satDirty) { fillPalTexture(&pal_tex); fillWaterTexture(&water_tex); }
 			sceneUpdate(speed);
-			gameUpdate(ix, iy, camTurnX, camTurnY, (kHeld & KEY_R) != 0, (kDown & KEY_L) != 0, (kHeld & KEY_L) != 0);
+			gameUpdate(ix, iy, camTurnX, camTurnY, (kHeld & KEY_R) != 0, (kDown & KEY_L) != 0, (kHeld & KEY_L) != 0, (kDown & (KEY_R | KEY_ZL | KEY_ZR)) != 0);
 
 			C3D_RenderTargetClear(targetLeft, C3D_CLEAR_ALL, clearColor, 0);
 			C3D_FrameDrawOn(targetLeft);
@@ -2632,7 +2820,7 @@ int main()
 				sunElev < 0.08f, paused, dayOnly, wideMode, firstPerson, iod > 0.0f,
 				inTitle, lhLit, dlgTimer > 0.0f, dlg1, dlg2, dlg3, qhint,
 				tod, sat, playTimer, bestTime,
-				crystalsGot, NB_CRYSTALS, gameWon,
+				crystalsGot, NB_CRYSTALS, playerHp, PLAYER_MAX_HP, gameWon,
 				curFps, curCpu, curGpu, curCmd,
 				cpos, cgot
 			};
