@@ -2047,8 +2047,7 @@ int main()
 		if (toggleWide)
 		{
 			wideMode = !wideMode;
-			audioExit();
-	C3D_RenderTargetDelete(targetLeft);
+			C3D_RenderTargetDelete(targetLeft);
 			if (targetRight) { C3D_RenderTargetDelete(targetRight); targetRight = NULL; }
 			if (wideMode)
 			{
