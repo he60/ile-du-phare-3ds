@@ -1,7 +1,13 @@
 #include "audio.h"
 #include <3ds.h>
 #include <math.h>
+#include <stdio.h>
 #include <string.h>
+
+#define TSF_IMPLEMENTATION
+#include "tsf.h"
+#define TML_IMPLEMENTATION
+#include "tml.h"
 
 #define AUDIO_RATE    22050
 #define BUF_SAMPLES   1536
@@ -25,34 +31,26 @@ static s16*        audioBuf = NULL;
 static ndspWaveBuf wbuf[NB_WBUF];
 static Sfx         sfx[MAX_SFX];
 
-// État du séquenceur musical
+// TinySoundFont + lecteur MIDI (4 pistes packées dans romfs:/music/)
+static tsf*         g_tsf = NULL;
+static tml_message* midiHead[4] = { NULL, NULL, NULL, NULL };
+static tml_message* curMsg = NULL;
+static double       midiMsec = 0.0;
+
 static MusicTrack curTrack = TRACK_MAIN_ISLAND;
 static MusicTrack targetTrack = TRACK_MAIN_ISLAND;
 static float      trackGain = 1.0f;
 static int        curIslandId = 0;
-static float      waveVol = 0.08f;
+static float      waveVol = 0.07f;
 
 static u32   noiseRng = 0x12345678u;
 static float lpL = 0.0f, lpR = 0.0f;
-static float seqT = 0.0f, stepAcc = 0.0f;
-static int   stepIdx = 0;
-
-// Voix du synthé : flûte/lead, basse, harpe/arpège, pad (3 voix)
-static float leadPh = 0.0f, leadFreq = 0.0f, leadEnv = 0.0f, leadAge = 0.0f;
-static float bassPh = 0.0f, bassFreq = 0.0f, bassEnv = 0.0f;
-static float arpPh  = 0.0f, arpFreq  = 0.0f, arpEnv  = 0.0f, arpPan = 0.0f;
-static float padPh[3] = { 0 }, padFreq[3] = { 261.63f, 329.63f, 392.00f };
+static float seqT = 0.0f;
 
 static float nrand(void)
 {
 	noiseRng = noiseRng * 1664525u + 1013904223u;
 	return ((s32)(noiseRng >> 8) * (1.0f / 8388608.0f)) - 1.0f;
-}
-
-// Note MIDI -> Hz (0 = silence, -1 = tenir la note)
-static float midiHz(int m)
-{
-	return 440.0f * powf(2.0f, (m - 69) / 12.0f);
 }
 
 static void addSfx(SfxType type, float f0, float f1, float dur, float amp, float pan, float delay)
@@ -102,185 +100,123 @@ void audioPlayWin(void)
 		addSfx(SFX_TONE, notes[i], notes[i], 0.45f, 0.24f, (i - 2) * 0.2f, i * 0.10f);
 }
 
-// ======================= PARTITIONS (32 croches par thème) =======================
-// 0 = silence, >0 = note MIDI
-typedef struct
+static void resetMidiTrack(MusicTrack trk)
 {
-	float stepDur;       // durée d'une croche (sec)
-	s8    lead[32];      // mélodie principale (flûte / ocarina)
-	s8    bass[32];      // ligne de basse
-	s8    arp[32];       // harpe / guitare pincée
-	s8    chords[4][3];  // 4 accords (1 par mesure de 8 croches)
-} Song;
+	if (!g_tsf) return;
+	tsf_note_off_all(g_tsf);
+	tsf_channel_set_bank(g_tsf, 9, 128); // Canal 9 = percussions GM
+	curTrack = trk;
+	curMsg   = midiHead[trk];
+	midiMsec = 0.0;
+}
 
-static const Song songs[4] =
+static void renderMidiBlock(s16* out, int nsamples)
 {
-	// 0: TRACK_MAIN_ISLAND — "Île Paisible" (Sol majeur, joyeux et lumineux, ~110 BPM)
-	{
-		0.27f,
-		{ 71, 74, 79,  0, 78, 74, 71,  0,  72, 76, 79,  0, 76, 74, 71,  0,
-		  69, 72, 76, 74, 71,  0, 67, 69,  71, 74, 78, 79, 74,  0,  0,  0 },
-		{ 43,  0, 50,  0, 43,  0, 50,  0,  48,  0, 55,  0, 48,  0, 55,  0,
-		  45,  0, 52,  0, 45,  0, 52,  0,  50,  0, 57,  0, 50, 47, 45,  0 },
-		{ 55, 59, 62, 67, 62, 59, 62, 67,  60, 64, 67, 72, 67, 64, 67, 72,
-		  57, 60, 64, 69, 64, 60, 64, 69,  57, 62, 66, 69, 66, 62, 66, 62 },
-		{ {55,59,62}, {48,52,55}, {57,60,64}, {50,54,57} }
-	},
-	// 1: TRACK_SEA — "Grand Océan" (épique et entraînant façon Wind Waker, ~136 BPM)
-	{
-		0.22f,
-		{ 67,  0, 72, 74, 76,  0, 79, 76,  74,  0, 72, 74, 76,  0, 72,  0,
-		  77,  0, 79, 81, 79,  0, 76, 72,  74, 76, 79,  0, 81, 79, 74,  0 },
-		{ 48, 48, 55, 48, 48, 48, 55, 48,  45, 45, 52, 45, 45, 45, 52, 45,
-		  41, 41, 48, 41, 41, 41, 48, 41,  43, 43, 50, 43, 43, 47, 50, 55 },
-		{ 60, 64, 67, 64, 60, 67, 64, 67,  57, 60, 64, 60, 57, 64, 60, 64,
-		  53, 57, 60, 57, 53, 60, 57, 60,  55, 59, 62, 59, 55, 62, 59, 62 },
-		{ {48,52,55}, {45,48,52}, {53,57,60}, {55,59,62} }
-	},
-	// 2: TRACK_ISLET — "Îlot Mystérieux" (Ré dorien, aventure / exploration, ~100 BPM)
-	{
-		0.30f,
-		{ 69,  0, 72, 74, 76,  0, 74, 72,  69,  0, 67,  0, 69,  0,  0,  0,
-		  74,  0, 76, 79, 77,  0, 74, 72,  71, 69, 67,  0, 69,  0,  0,  0 },
-		{ 50,  0,  0, 50, 57,  0, 50,  0,  48,  0,  0, 48, 55,  0, 48,  0,
-		  46,  0,  0, 46, 53,  0, 46,  0,  45,  0, 52,  0, 45,  0, 48,  0 },
-		{ 62, 65, 69, 65, 62, 69, 65,  0,  60, 64, 67, 64, 60, 67, 64,  0,
-		  58, 62, 65, 62, 58, 65, 62,  0,  57, 61, 64, 61, 57, 64,  0,  0 },
-		{ {50,53,57}, {48,52,55}, {46,50,53}, {45,49,52} }
-	},
-	// 3: TRACK_NIGHT — "Nuit Étoilée" (La mineur doux, lent et apaisant, ~80 BPM)
-	{
-		0.37f,
-		{ 76,  0,  0, 79, 76,  0, 72,  0,  74,  0,  0, 72, 71,  0,  0,  0,
-		  72,  0, 76,  0, 79,  0, 81, 79,  76,  0, 74,  0, 72,  0,  0,  0 },
-		{ 45,  0,  0,  0, 52,  0,  0,  0,  41,  0,  0,  0, 48,  0,  0,  0,
-		  48,  0,  0,  0, 55,  0,  0,  0,  43,  0,  0,  0, 50,  0,  0,  0 },
-		{ 57, 64, 69,  0, 64, 60,  0,  0,  53, 60, 65,  0, 60, 57,  0,  0,
-		  60, 64, 67,  0, 64, 60,  0,  0,  55, 59, 62,  0, 59, 55,  0,  0 },
-		{ {45,52,60}, {41,48,57}, {48,55,64}, {43,50,59} }
-	},
-};
+	static const int isleShift[5] = { 0, 2, -2, 3, -1 };
+	int transpose = (curTrack == TRACK_ISLET) ? isleShift[curIslandId % 5] : 0;
 
-static void triggerStep(const Song* S, int idx, int transpose)
-{
-	int mL = S->lead[idx];
-	if (mL > 0) { leadFreq = midiHz(mL + transpose); leadEnv = 0.16f; leadAge = 0.0f; }
-
-	int mB = S->bass[idx];
-	if (mB > 0) { bassFreq = midiHz(mB + transpose); bassEnv = (curTrack == TRACK_SEA) ? 0.18f : 0.13f; }
-
-	int mA = S->arp[idx];
-	if (mA > 0)
+	if (!g_tsf || !midiHead[curTrack])
 	{
-		arpFreq = midiHz(mA + transpose);
-		arpEnv  = (curTrack == TRACK_NIGHT) ? 0.09f : 0.11f;
-		arpPan  = (idx & 1) ? 0.38f : -0.38f;
+		memset(out, 0, (size_t)nsamples * 4);
+		return;
 	}
 
-	int bar = (idx >> 3) & 3;
-	for (int v = 0; v < 3; v++)
-		padFreq[v] = midiHz(S->chords[bar][v] + transpose);
+	// Rendu par tranches de 64 samples pour une précision rythmique MIDI parfaite
+	int rem = nsamples;
+	s16* dst = out;
+	while (rem > 0)
+	{
+		int chunk = rem > 64 ? 64 : rem;
+		midiMsec += chunk * (1000.0 / (double)AUDIO_RATE);
+
+		while (curMsg && midiMsec >= curMsg->time)
+		{
+			switch (curMsg->type)
+			{
+				case TML_PROGRAM_CHANGE:
+					tsf_channel_set_presetnumber(g_tsf, curMsg->channel, curMsg->program, (curMsg->channel == 9));
+					break;
+				case TML_NOTE_ON:
+				{
+					int key = curMsg->key + ((curMsg->channel == 9) ? 0 : transpose);
+					if (key >= 0 && key <= 127)
+						tsf_channel_note_on(g_tsf, curMsg->channel, key, curMsg->velocity / 127.0f);
+					break;
+				}
+				case TML_NOTE_OFF:
+				{
+					int key = curMsg->key + ((curMsg->channel == 9) ? 0 : transpose);
+					if (key >= 0 && key <= 127)
+						tsf_channel_note_off(g_tsf, curMsg->channel, key);
+					break;
+				}
+				case TML_PITCH_BEND:
+					tsf_channel_set_pitchwheel(g_tsf, curMsg->channel, curMsg->pitch_bend);
+					break;
+				case TML_CONTROL_CHANGE:
+					tsf_channel_midi_control(g_tsf, curMsg->channel, curMsg->control, curMsg->control_value);
+					break;
+				default:
+					break;
+			}
+			curMsg = curMsg->next;
+		}
+		// Boucle parfaite en fin de fichier MIDI
+		if (!curMsg)
+		{
+			tsf_note_off_all(g_tsf);
+			curMsg   = midiHead[curTrack];
+			midiMsec = 0.0;
+		}
+
+		tsf_render_short(g_tsf, dst, chunk, 0);
+		dst += chunk * 2;
+		rem -= chunk;
+	}
 }
 
 static void fillBuffer(s16* out, int nsamples)
 {
+	static s16 midiBuf[BUF_SAMPLES * 2];
+	renderMidiBlock(midiBuf, nsamples);
+
 	const float invRate = 1.0f / (float)AUDIO_RATE;
 	const float twoPi   = 6.2831853f;
-	// Légère transposition (-2..+2 demi-tons) selon l'îlot pour différencier chaque île
-	static const int isleShift[5] = { 0, 2, -2, 3, -1 };
 
 	for (int i = 0; i < nsamples; i++)
 	{
 		seqT += invRate;
 
-		// Fondu croisé doux lors d'un changement de thème (île <-> bateau <-> nuit)
+		// Fondu croisé doux lors d'un changement de zone (île <-> barque <-> îlot <-> nuit)
 		if (curTrack != targetTrack)
 		{
-			trackGain -= invRate * 2.4f;
+			trackGain -= invRate * 2.5f;
 			if (trackGain <= 0.0f)
 			{
 				trackGain = 0.0f;
-				curTrack  = targetTrack;
-				stepIdx   = 0;
-				stepAcc   = 0.0f;
-				leadEnv = bassEnv = arpEnv = 0.0f;
+				resetMidiTrack(targetTrack);
 			}
 		}
 		else if (trackGain < 1.0f)
 		{
-			trackGain += invRate * 1.8f;
+			trackGain += invRate * 2.0f;
 			if (trackGain > 1.0f) trackGain = 1.0f;
 		}
 
-		const Song* S = &songs[curTrack];
-		int transpose = (curTrack == TRACK_ISLET) ? isleShift[curIslandId % 5] : 0;
+		// 1. Musique MIDI + SoundFont
+		float L = (midiBuf[i * 2 + 0] * (1.0f / 32768.0f)) * trackGain * 0.85f;
+		float R = (midiBuf[i * 2 + 1] * (1.0f / 32768.0f)) * trackGain * 0.85f;
 
-		stepAcc += invRate;
-		if (stepAcc >= S->stepDur)
-		{
-			stepAcc -= S->stepDur;
-			triggerStep(S, stepIdx, transpose);
-			stepIdx = (stepIdx + 1) & 31;
-		}
-
-		// 1. Flûte / Ocarina (vibrato doux après 0.10s + attaque douce)
-		float lead = 0.0f;
-		if (leadEnv > 0.0005f)
-		{
-			leadAge += invRate;
-			float vib = (leadAge > 0.10f) ? (1.0f + 0.006f * sinf(leadAge * 34.0f)) : 1.0f;
-			leadPh += leadFreq * vib * invRate;
-			if (leadPh >= 1.0f) leadPh -= 1.0f;
-			float atk = leadAge < 0.025f ? (leadAge / 0.025f) : 1.0f;
-			lead = (sinf(leadPh * twoPi) + 0.22f * sinf(leadPh * twoPi * 2.0f)) * leadEnv * atk;
-			leadEnv *= (curTrack == TRACK_SEA) ? 0.99982f : 0.99986f;
-		}
-
-		// 2. Basse ronde et chaude
-		float bass = 0.0f;
-		if (bassEnv > 0.0005f)
-		{
-			bassPh += bassFreq * invRate;
-			if (bassPh >= 1.0f) bassPh -= 1.0f;
-			bass = (sinf(bassPh * twoPi) + 0.28f * sinf(bassPh * twoPi * 2.0f)) * bassEnv;
-			bassEnv *= (curTrack == TRACK_SEA) ? 0.99955f : 0.99975f;
-		}
-
-		// 3. Harpe / Guitare pincée (stéréo)
-		float arp = 0.0f;
-		if (arpEnv > 0.0005f)
-		{
-			arpPh += arpFreq * invRate;
-			if (arpPh >= 1.0f) arpPh -= 1.0f;
-			// Onde triangulaire douce + harmonique brillante
-			float tri = 4.0f * fabsf(arpPh - 0.5f) - 1.0f;
-			arp = (tri * 0.75f + sinf(arpPh * twoPi * 2.0f) * 0.25f) * arpEnv;
-			arpEnv *= 0.99962f;
-		}
-
-		// 4. Pad cordes doux en arrière-plan
-		float pad = 0.0f;
-		for (int v = 0; v < 3; v++)
-		{
-			padPh[v] += padFreq[v] * invRate;
-			if (padPh[v] >= 1.0f) padPh[v] -= 1.0f;
-			pad += sinf(padPh[v] * twoPi);
-		}
-		pad *= (curTrack == TRACK_SEA) ? 0.024f : 0.020f;
-
-		// 5. Ressac de l'océan (indépendant du fondu musical)
+		// 2. Ressac de l'océan
 		float swell = 0.55f + 0.45f * sinf(seqT * 0.85f);
 		float alpha = 0.04f + 0.06f * swell;
 		lpL += alpha * (nrand() - lpL);
 		lpR += alpha * (nrand() - lpR);
 		float wv = waveVol * swell;
+		L += lpL * wv;
+		R += lpR * wv;
 
-		float mL = (lead * 0.92f + bass + pad + arp * (1.0f - arpPan)) * trackGain;
-		float mR = (lead * 1.08f + bass + pad + arp * (1.0f + arpPan)) * trackGain;
-		float L = mL + lpL * wv;
-		float R = mR + lpR * wv;
-
-		// 6. Effets sonores (SFX)
+		// 3. Effets sonores (SFX)
 		for (int s = 0; s < MAX_SFX; s++)
 		{
 			Sfx* E = &sfx[s];
@@ -308,10 +244,21 @@ static void fillBuffer(s16* out, int nsamples)
 
 		if (L >  1.0f) L =  1.0f; else if (L < -1.0f) L = -1.0f;
 		if (R >  1.0f) R =  1.0f; else if (R < -1.0f) R = -1.0f;
-		out[i * 2 + 0] = (s16)(L * 28000.0f);
-		out[i * 2 + 1] = (s16)(R * 28000.0f);
+		out[i * 2 + 0] = (s16)(L * 30000.0f);
+		out[i * 2 + 1] = (s16)(R * 30000.0f);
 	}
 	DSP_FlushDataCache(out, (u32)(nsamples * 4));
+}
+
+static tml_message* loadMidi(const char* name)
+{
+	char path[96];
+	// Priorité optionnelle à la carte SD si tu veux tester tes propres MIDI sans recompiler
+	snprintf(path, sizeof(path), "sdmc:/3ds/music/%s", name);
+	tml_message* m = tml_load_filename(path);
+	if (m) return m;
+	snprintf(path, sizeof(path), "romfs:/music/%s", name);
+	return tml_load_filename(path);
 }
 
 void audioInit(void)
@@ -319,6 +266,22 @@ void audioInit(void)
 	if (R_FAILED(ndspInit())) { audioOk = false; return; }
 	audioBuf = (s16*)linearAlloc(BUF_SAMPLES * 2 * sizeof(s16) * NB_WBUF);
 	if (!audioBuf) { ndspExit(); audioOk = false; return; }
+
+	// Chargement de la SoundFont GM (SD en priorité, sinon romfs packé dans le .3dsx)
+	g_tsf = tsf_load_filename("sdmc:/3ds/music/soundfont.sf2");
+	if (!g_tsf) g_tsf = tsf_load_filename("romfs:/soundfont.sf2");
+	if (g_tsf)
+	{
+		tsf_set_output(g_tsf, TSF_STEREO_INTERLEAVED, AUDIO_RATE, -2.0f);
+		tsf_set_max_voices(g_tsf, 24);
+		tsf_channel_set_bank(g_tsf, 9, 128);
+	}
+
+	midiHead[TRACK_MAIN_ISLAND] = loadMidi("island.mid");
+	midiHead[TRACK_SEA]         = loadMidi("sea.mid");
+	midiHead[TRACK_ISLET]       = loadMidi("islet.mid");
+	midiHead[TRACK_NIGHT]       = loadMidi("night.mid");
+	resetMidiTrack(TRACK_MAIN_ISLAND);
 
 	audioOk = true;
 	memset(sfx, 0, sizeof(sfx));
@@ -330,9 +293,6 @@ void audioInit(void)
 	float mix[12] = { 0 };
 	mix[0] = 1.0f; mix[1] = 1.0f;
 	ndspChnSetMix(0, mix);
-
-	triggerStep(&songs[curTrack], 0, 0);
-	stepIdx = 1;
 
 	memset(wbuf, 0, sizeof(wbuf));
 	for (int b = 0; b < NB_WBUF; b++)
@@ -349,9 +309,8 @@ void audioUpdate(MusicTrack track, int islandId, bool inBoat, float boatSpd)
 	if (!audioOk) return;
 	targetTrack = track;
 	curIslandId = islandId;
-	waveVol = inBoat ? (0.13f + 0.035f * boatSpd) : 0.07f;
+	waveVol = inBoat ? (0.12f + 0.03f * boatSpd) : 0.06f;
 
-	// Ré-enfile tous les buffers terminés ou libres (récupère automatiquement après switch Wide / menu HOME / veille)
 	for (int b = 0; b < NB_WBUF; b++)
 	{
 		if (wbuf[b].status == NDSP_WBUF_DONE || wbuf[b].status == NDSP_WBUF_FREE)
@@ -364,11 +323,18 @@ void audioUpdate(MusicTrack track, int islandId, bool inBoat, float boatSpd)
 
 void audioExit(void)
 {
-	if (!audioOk) return;
-	ndspChnReset(0);
-	ndspExit();
-	if (audioBuf) { linearFree(audioBuf); audioBuf = NULL; }
-	audioOk = false;
+	if (audioOk)
+	{
+		ndspChnReset(0);
+		ndspExit();
+		if (audioBuf) { linearFree(audioBuf); audioBuf = NULL; }
+		audioOk = false;
+	}
+	for (int i = 0; i < 4; i++)
+	{
+		if (midiHead[i]) { tml_free(midiHead[i]); midiHead[i] = NULL; }
+	}
+	if (g_tsf) { tsf_close(g_tsf); g_tsf = NULL; }
 }
 
 bool audioIsAvailable(void) { return audioOk; }

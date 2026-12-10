@@ -2001,6 +2001,7 @@ static void sceneExit(void)
 int main()
 {
 	osSetSpeedupEnable(true);   // New 3DS : CPU 804 MHz + cache L2 (sans effet sur Old 3DS)
+	romfsInit();
 	gfxInitDefault();
 	gfxSet3D(true);
 	C3D_Init(C3D_DEFAULT_CMDBUF_SIZE);
@@ -2179,5 +2180,6 @@ int main()
 	sceneExit();
 	C3D_Fini();
 	gfxExit();
+	romfsExit();
 	return 0;
 }
