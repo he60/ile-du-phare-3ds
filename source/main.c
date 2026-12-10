@@ -1,10 +1,11 @@
-﻿#include <3ds.h>
+#include <3ds.h>
 #include <citro3d.h>
 #include <string.h>
 #include <stdio.h>
 #include <math.h>
 #include "vshader_shbin.h"
 #include "wshader_shbin.h"
+#include "fshader_shbin.h"
 #include "audio.h"
 #include "bottom_ui.h"
 
@@ -180,8 +181,21 @@ static void top_vertex(vertex* v, int i, int k)
 	float dx = (hgt(x + e, z, R) - hgt(x - e, z, R)) / (2.0f * e);
 	float dz = (hgt(x, z + e, R) - hgt(x, z - e, R)) / (2.0f * e);
 	float len = sqrtf(dx * dx + 1.0f + dz * dz);
+
+	// Ambient Occlusion précalculée dans la longueur de la normale (creux et pieds des sapins)
+	float ao = 0.78f + 0.22f * clamp01(y / 0.35f);
+	for (int t = 0; t < n_trees; t++)
+	{
+		float ddx = x - tinst[t].x, ddz = z - tinst[t].z;
+		float d2 = ddx * ddx + ddz * ddz;
+		if (d2 < 0.36f * 0.36f)
+			ao *= 0.62f + 0.38f * (sqrtf(d2) / 0.36f);
+	}
+	if (ao < 0.48f) ao = 0.48f;
+	if (ao > 1.00f) ao = 1.00f;
+
 	v->position[0] = x; v->position[1] = y; v->position[2] = z;
-	v->normal[0] = -dx / len; v->normal[1] = 1.0f / len; v->normal[2] = -dz / len;
+	v->normal[0] = (-dx / len) * ao; v->normal[1] = (1.0f / len) * ao; v->normal[2] = (-dz / len) * ao;
 	v->sway[0] = 0; v->sway[1] = 0;
 }
 
@@ -268,11 +282,23 @@ static int add_trunk(vertex* o, int n, const TreeInst* T)
 		tv(&o[n], T, x0, 0, z0, nx, 0, nz, C_TRUNK);   set_uv_tile(&o[n],   C_TRUNK, 0.0f, 0.0f);
 		tv(&o[n+1], T, x1, 0, z1, nx, 0, nz, C_TRUNK); set_uv_tile(&o[n+1], C_TRUNK, 1.0f, 0.0f);
 		tv(&o[n+2], T, x1, h, z1, nx, 0, nz, C_TRUNK); set_uv_tile(&o[n+2], C_TRUNK, 1.0f, 1.0f);
-		ensure_ccw(&o[n]); n += 3;
+		ensure_ccw(&o[n]);
+		for (int q = 0; q < 3; q++)
+		{
+			float s = (o[n+q].position[1] < T->y + 0.05f * T->s) ? 0.55f : 0.75f;
+			o[n+q].normal[0] *= s; o[n+q].normal[1] *= s; o[n+q].normal[2] *= s;
+		}
+		n += 3;
 		tv(&o[n], T, x0, 0, z0, nx, 0, nz, C_TRUNK);   set_uv_tile(&o[n],   C_TRUNK, 0.0f, 0.0f);
 		tv(&o[n+1], T, x1, h, z1, nx, 0, nz, C_TRUNK); set_uv_tile(&o[n+1], C_TRUNK, 1.0f, 1.0f);
 		tv(&o[n+2], T, x0, h, z0, nx, 0, nz, C_TRUNK); set_uv_tile(&o[n+2], C_TRUNK, 0.0f, 1.0f);
-		ensure_ccw(&o[n]); n += 3;
+		ensure_ccw(&o[n]);
+		for (int q = 0; q < 3; q++)
+		{
+			float s = (o[n+q].position[1] < T->y + 0.05f * T->s) ? 0.55f : 0.75f;
+			o[n+q].normal[0] *= s; o[n+q].normal[1] *= s; o[n+q].normal[2] *= s;
+		}
+		n += 3;
 	}
 	return n;
 }
@@ -287,7 +313,13 @@ static int add_cone(vertex* o, int n, const TreeInst* T, float r, float y0, floa
 		tv(&o[n], T, cosf(a0) * r, y0, sinf(a0) * r, nx, ny, nz, T->fol);   set_uv_tile(&o[n],   T->fol, 0.0f, 0.0f);
 		tv(&o[n+1], T, cosf(a1) * r, y0, sinf(a1) * r, nx, ny, nz, T->fol); set_uv_tile(&o[n+1], T->fol, 1.0f, 0.0f);
 		tv(&o[n+2], T, 0.0f,         y1, 0.0f,         nx, ny, nz, T->fol); set_uv_tile(&o[n+2], T->fol, 0.5f, 1.0f);
-		ensure_ccw(&o[n]); n += 3;
+		ensure_ccw(&o[n]);
+		for (int q = 0; q < 3; q++)
+		{
+			float s = (o[n+q].position[1] < T->y + (y1 - 0.02f) * T->s) ? 0.62f : 1.0f;
+			o[n+q].normal[0] *= s; o[n+q].normal[1] *= s; o[n+q].normal[2] *= s;
+		}
+		n += 3;
 	}
 	return n;
 }
@@ -904,12 +936,12 @@ static void build_sea(void)
 #define FF_VERTS    (NB_FF * 6)
 #define NB_CRYSTALS 15
 #define CRYS_VERTS  24
-#define BOAT_MAX    180
+#define BOAT_MAX    360
 #define NB_BIRDS    10
 #define BIRD_VERTS  (NB_BIRDS * 12)
 #define NB_WAKE     16
 #define WAKE_VERTS  (NB_WAKE * 6)
-#define LH_MAX      680
+#define LH_MAX      1100
 #define BEAM_VERTS  12
 #define NB_ENEMIES  8
 #define ENEMY_VERTS 72
@@ -1055,6 +1087,43 @@ static void add_octa(vertex* out, int* n, int maxv, float cx, float cy, float cz
 	{
 		flat_tri(&out[*n], pts[f[i][0]], pts[f[i][1]], pts[f[i][2]], col, ctr);
 		*n += 3;
+	}
+}
+
+// Ajoute une boîte rectangulaire (6 faces = 36 sommets) orientée selon yaw, avec AO bas/haut
+static void add_box(vertex* out, int* n, int maxv, float cx, float cy, float cz,
+                    float hx, float hy, float hz, float yaw, int col, float aoBot, float aoTop)
+{
+	if (*n + 36 > maxv) return;
+	float c = cosf(yaw), s = sinf(yaw);
+	const float lx[8] = { -hx, hx, hx, -hx, -hx, hx, hx, -hx };
+	const float ly[8] = { -hy,-hy,-hy, -hy,  hy, hy, hy,  hy };
+	const float lz[8] = { -hz,-hz, hz,  hz, -hz,-hz, hz,  hz };
+	float p[8][3];
+	for (int i = 0; i < 8; i++)
+	{
+		p[i][0] = cx + c * lx[i] - s * lz[i];
+		p[i][1] = cy + ly[i];
+		p[i][2] = cz + s * lx[i] + c * lz[i];
+	}
+	const float ctr[3] = { cx, cy, cz };
+	const int q[6][4] = {
+		{0,1,2,3}, {4,7,6,5}, {0,4,5,1},
+		{1,5,6,2}, {2,6,7,3}, {3,7,4,0},
+	};
+	for (int f = 0; f < 6; f++)
+	{
+		const int tris[2][3] = { {q[f][0], q[f][1], q[f][2]}, {q[f][0], q[f][2], q[f][3]} };
+		for (int t = 0; t < 2; t++)
+		{
+			flat_tri(&out[*n], p[tris[t][0]], p[tris[t][1]], p[tris[t][2]], col, ctr);
+			for (int k = 0; k < 3; k++)
+			{
+				float ao = (out[*n + k].position[1] < cy) ? aoBot : aoTop;
+				out[*n + k].normal[0] *= ao; out[*n + k].normal[1] *= ao; out[*n + k].normal[2] *= ao;
+			}
+			*n += 3;
+		}
 	}
 }
 
@@ -1204,26 +1273,28 @@ static void init_fireflies(void)
 static void build_boat(void)
 {
 	n_boat = 0;
-	// Coque en bois (avant en -Z, arrière en +Z)
-	add_octa(boat_mesh, &n_boat, BOAT_MAX, 0.0f, 0.04f, 0.0f, 0.16f, 0.07f, 0.34f, 0.0f, C_TRUNK);
-	// Pont / banc clair
-	add_octa(boat_mesh, &n_boat, BOAT_MAX, 0.0f, 0.08f, 0.02f, 0.12f, 0.02f, 0.18f, 0.0f, C_SAND);
-	// Mât en bois
-	add_octa(boat_mesh, &n_boat, BOAT_MAX, 0.0f, 0.32f, -0.02f, 0.015f, 0.26f, 0.015f, 0.0f, C_TRUNK);
-	// Voile triangulaire blanche + fanion rouge
+	// Coque galbée en bois : fond + flancs gauche/droit + poupe + banc central + proue effilée
+	add_box(boat_mesh, &n_boat, BOAT_MAX,  0.00f, 0.035f,  0.02f, 0.11f, 0.020f, 0.24f, 0.0f, C_TRUNK, 0.65f, 0.90f);
+	add_box(boat_mesh, &n_boat, BOAT_MAX, -0.11f, 0.068f,  0.02f, 0.018f, 0.032f, 0.24f, 0.0f, C_TRUNK, 0.70f, 1.00f);
+	add_box(boat_mesh, &n_boat, BOAT_MAX,  0.11f, 0.068f,  0.02f, 0.018f, 0.032f, 0.24f, 0.0f, C_TRUNK, 0.70f, 1.00f);
+	add_box(boat_mesh, &n_boat, BOAT_MAX,  0.00f, 0.068f,  0.25f, 0.12f, 0.032f, 0.018f, 0.0f, C_TRUNK, 0.70f, 1.00f);
+	add_box(boat_mesh, &n_boat, BOAT_MAX,  0.00f, 0.072f,  0.04f, 0.095f, 0.014f, 0.08f, 0.0f, C_SAND,  0.80f, 1.00f);
+	add_octa(boat_mesh, &n_boat, BOAT_MAX, 0.00f, 0.062f, -0.26f, 0.115f, 0.048f, 0.13f, 0.0f, C_TRUNK);
+	// Mât droit fin
+	add_box(boat_mesh, &n_boat, BOAT_MAX,  0.00f, 0.315f, -0.04f, 0.013f, 0.26f, 0.013f, 0.0f, C_TRUNK, 0.75f, 1.00f);
+	// Voile triangulaire blanche bombée (avant + dos)
 	const float ctr[3] = { 0.0f, 0.30f, 0.20f };
-	float s0[3] = { 0.0f, 0.56f, -0.02f }, s1[3] = { -0.22f, 0.16f, -0.02f }, s2[3] = { 0.22f, 0.16f, -0.02f };
-	float s3[3] = { 0.0f, 0.36f, -0.10f }; // léger bombé de la voile vers l'avant
+	float s0[3] = { 0.0f, 0.56f, -0.04f }, s1[3] = { -0.22f, 0.16f, -0.04f }, s2[3] = { 0.22f, 0.16f, -0.04f };
+	float s3[3] = { 0.0f, 0.36f, -0.12f };
 	flat_tri(&boat_mesh[n_boat], s0, s1, s3, C_WHITE, ctr); n_boat += 3;
 	flat_tri(&boat_mesh[n_boat], s0, s3, s2, C_WHITE, ctr); n_boat += 3;
 	flat_tri(&boat_mesh[n_boat], s1, s2, s3, C_WHITE, ctr); n_boat += 3;
-	// Dos de la voile (visible de l'arrière)
-	const float ctrB[3] = { 0.0f, 0.30f, -0.20f };
+	const float ctrB[3] = { 0.0f, 0.30f, -0.22f };
 	flat_tri(&boat_mesh[n_boat], s0, s3, s1, C_WHITE, ctrB); n_boat += 3;
 	flat_tri(&boat_mesh[n_boat], s0, s2, s3, C_WHITE, ctrB); n_boat += 3;
 	flat_tri(&boat_mesh[n_boat], s1, s3, s2, C_WHITE, ctrB); n_boat += 3;
 	// Petit fanion rouge au sommet du mât
-	add_octa(boat_mesh, &n_boat, BOAT_MAX, 0.0f, 0.58f, 0.04f, 0.015f, 0.025f, 0.06f, 0.0f, C_RED);
+	add_box(boat_mesh, &n_boat, BOAT_MAX,  0.00f, 0.575f,  0.02f, 0.008f, 0.022f, 0.055f, 0.0f, C_RED, 0.90f, 1.00f);
 }
 
 static void init_birds_and_lh(void)
@@ -1293,25 +1364,47 @@ static void init_birds_and_lh(void)
 		flat_tri(&lh_mesh[n_lh], p0, p1, p2, C_TRUNK, ctrP); n_lh += 3;
 		flat_tri(&lh_mesh[n_lh], p0, p2, p3, C_TRUNK, ctrP); n_lh += 3;
 	}
-	// Cabane du Gardien (murs blancs + toit rouge)
-	float hx = -0.88f, hz = 1.65f, hy = ground(hx, hz) - 0.03f;
-	add_octa(lh_mesh, &n_lh, LH_MAX, hx, hy + 0.18f, hz, 0.28f, 0.20f, 0.26f, 0.35f, C_WHITE);
-	add_octa(lh_mesh, &n_lh, LH_MAX, hx, hy + 0.40f, hz, 0.36f, 0.18f, 0.34f, 0.35f, C_RED);
+	// Cabane du Gardien (vrais murs carrés, porte bois, 2 fenêtres lumineuses, cheminée pierre, toit pyramidal propre)
+	float hx = -0.88f, hz = 1.65f, hy = ground(hx, hz) - 0.04f, hyaw = 0.35f;
+	float ch = cosf(hyaw), sh = sinf(hyaw);
+	add_box(lh_mesh, &n_lh, LH_MAX, hx, hy + 0.16f, hz, 0.24f, 0.16f, 0.20f, hyaw, C_WHITE, 0.65f, 0.96f);
+	// Porte + 2 fenêtres sur la façade (+Z local)
+	add_box(lh_mesh, &n_lh, LH_MAX, hx - sh * 0.20f, hy + 0.11f, hz + ch * 0.20f, 0.055f, 0.11f, 0.018f, hyaw, C_TRUNK, 0.68f, 0.90f);
+	add_box(lh_mesh, &n_lh, LH_MAX, hx + ch * 0.13f - sh * 0.20f, hy + 0.20f, hz + sh * 0.13f + ch * 0.20f, 0.045f, 0.045f, 0.018f, hyaw, C_YELLOW, 0.95f, 1.0f);
+	add_box(lh_mesh, &n_lh, LH_MAX, hx - ch * 0.13f - sh * 0.20f, hy + 0.20f, hz - sh * 0.13f + ch * 0.20f, 0.045f, 0.045f, 0.018f, hyaw, C_YELLOW, 0.95f, 1.0f);
+	// Cheminée en pierre
+	add_box(lh_mesh, &n_lh, LH_MAX, hx + ch * 0.15f + sh * 0.10f, hy + 0.39f, hz + sh * 0.15f - ch * 0.10f, 0.055f, 0.12f, 0.055f, hyaw, C_ROCK2, 0.78f, 1.0f);
+	// Toit en pente à 4 pans (pyramide carrée orientée selon hyaw)
+	{
+		float y0 = hy + 0.31f, y1 = hy + 0.54f, rxR = 0.29f, rzR = 0.25f;
+		float rc[4][3] = {
+			{ hx + ch*(-rxR) - sh*(-rzR), y0, hz + sh*(-rxR) + ch*(-rzR) },
+			{ hx + ch*( rxR) - sh*(-rzR), y0, hz + sh*( rxR) + ch*(-rzR) },
+			{ hx + ch*( rxR) - sh*( rzR), y0, hz + sh*( rxR) + ch*( rzR) },
+			{ hx + ch*(-rxR) - sh*( rzR), y0, hz + sh*(-rxR) + ch*( rzR) },
+		};
+		float rtop[3] = { hx, y1, hz }, rctr[3] = { hx, y0 - 0.1f, hz };
+		for (int i = 0; i < 4; i++)
+		{
+			flat_tri(&lh_mesh[n_lh], rc[i], rc[(i + 1) & 3], rtop, C_RED, rctr);
+			n_lh += 3;
+		}
+	}
 	// Bûches du feu de camp devant la cabane
 	float cy = ground(campX, campZ);
-	add_octa(lh_mesh, &n_lh, LH_MAX, campX, cy + 0.02f, campZ, 0.10f, 0.03f, 0.04f, 0.4f, C_TRUNK);
-	add_octa(lh_mesh, &n_lh, LH_MAX, campX, cy + 0.02f, campZ, 0.10f, 0.03f, 0.04f, 1.9f, C_TRUNK);
+	add_box(lh_mesh, &n_lh, LH_MAX, campX, cy + 0.025f, campZ, 0.10f, 0.024f, 0.028f, 0.4f, C_TRUNK, 0.65f, 0.90f);
+	add_box(lh_mesh, &n_lh, LH_MAX, campX, cy + 0.025f, campZ, 0.10f, 0.024f, 0.028f, 1.9f, C_TRUNK, 0.65f, 0.90f);
 	// PNJ Gardien du Phare (debout devant sa cabane, loin de la barque)
 	float ny = ground(npcX, npcZ);
 	add_octa(lh_mesh, &n_lh, LH_MAX, npcX, ny + 0.09f, npcZ, 0.065f, 0.10f, 0.065f, 0.0f, C_BLUE);
 	add_octa(lh_mesh, &n_lh, LH_MAX, npcX, ny + 0.18f, npcZ, 0.042f, 0.042f, 0.042f, 0.0f, C_SKIN);
 	add_octa(lh_mesh, &n_lh, LH_MAX, npcX, ny + 0.23f, npcZ, 0.075f, 0.045f, 0.075f, 0.0f, C_YELLOW);
 
-	// Arche / Ruines antiques + 3 Braseros sur l'îlot 0 (Nord-Est)
+	// Arche / Ruines antiques (vraies colonnes carrées + linteau) + 3 Braseros carrés sur l'îlot 0 (Nord-Est)
 	float rx = islet_pos[0][0], rz = islet_pos[0][1], ry = islet_ground(rx, rz) - 0.05f;
-	add_octa(lh_mesh, &n_lh, LH_MAX, rx - 0.32f, ry + 0.32f, rz, 0.09f, 0.38f, 0.09f, 0.0f, C_ROCK2);
-	add_octa(lh_mesh, &n_lh, LH_MAX, rx + 0.32f, ry + 0.32f, rz, 0.09f, 0.38f, 0.09f, 0.0f, C_ROCK2);
-	add_octa(lh_mesh, &n_lh, LH_MAX, rx,         ry + 0.68f, rz, 0.45f, 0.09f, 0.12f, 0.0f, C_ROCK2);
+	add_box(lh_mesh, &n_lh, LH_MAX, rx - 0.34f, ry + 0.32f, rz, 0.085f, 0.34f, 0.085f, 0.0f, C_ROCK2, 0.62f, 1.00f);
+	add_box(lh_mesh, &n_lh, LH_MAX, rx + 0.34f, ry + 0.32f, rz, 0.085f, 0.34f, 0.085f, 0.0f, C_ROCK2, 0.62f, 1.00f);
+	add_box(lh_mesh, &n_lh, LH_MAX, rx,         ry + 0.68f, rz, 0.46f,  0.085f, 0.11f,  0.0f, C_ROCK2, 0.85f, 1.00f);
 	for (int b = 0; b < 3; b++)
 	{
 		float ba = b * (2.0f * M_PI / 3.0f) + 0.5f;
@@ -1319,7 +1412,7 @@ static void init_birds_and_lh(void)
 		brazierPos[b][1] = rz + sinf(ba) * 1.15f;
 		brazierLit[b] = false;
 		float by = islet_ground(brazierPos[b][0], brazierPos[b][1]);
-		add_octa(lh_mesh, &n_lh, LH_MAX, brazierPos[b][0], by + 0.12f, brazierPos[b][1], 0.10f, 0.15f, 0.10f, 0.0f, C_ROCK);
+		add_box(lh_mesh, &n_lh, LH_MAX, brazierPos[b][0], by + 0.11f, brazierPos[b][1], 0.085f, 0.12f, 0.085f, ba, C_ROCK, 0.65f, 0.95f);
 	}
 	solarBoost = false;
 
@@ -1514,6 +1607,23 @@ static shaderProgram_s program;
 static int uLoc_projection, uLoc_modelView;
 static int uLoc_lightVec, uLoc_lightHalfVec, uLoc_lightClr, uLoc_ambClr, uLoc_material;
 static int uLoc_swayU, uLoc_swayAmp, uLoc_uvOffset;
+
+// Shader monde (Fragment Lighting par pixel + Ambient Occlusion + Lumières ponctuelles)
+static DVLB_s* fshader_dvlb;
+static shaderProgram_s fProgram;
+static int uLoc_fProj, uLoc_fMv, uLoc_fSwayU, uLoc_fSwayAmp;
+static C3D_LightEnv   worldLightEnv;
+static C3D_Light      sunLight, campLight, crysLight;
+static C3D_LightLut   lut_worldSpec;
+static C3D_LightLutDA lut_pointAttn;
+static const C3D_Material worldPicaMat =
+{
+	{ 1.0f, 1.0f, 1.0f },     // ambient
+	{ 0.85f, 0.85f, 0.85f },  // diffuse
+	{ 0.28f, 0.28f, 0.28f },  // specular0
+	{ 0.0f, 0.0f, 0.0f },     // specular1
+	{ 0.0f, 0.0f, 0.0f },     // emission
+};
 
 // Shader eau (Fragment Lighting + Normal Mapping + Fresnel materiels du PICA200)
 static DVLB_s* wshader_dvlb;
@@ -2120,6 +2230,15 @@ static void sceneInit(void)
 	uLoc_swayAmp      = shaderInstanceGetUniformLocation(program.vertexShader, "swayAmp");
 	uLoc_uvOffset     = shaderInstanceGetUniformLocation(program.vertexShader, "uvOffset");
 
+	// Shader monde (Fragment Lighting par pixel + AO + Lumières ponctuelles)
+	fshader_dvlb = DVLB_ParseFile((u32*)fshader_shbin, fshader_shbin_size);
+	shaderProgramInit(&fProgram);
+	shaderProgramSetVsh(&fProgram, &fshader_dvlb->DVLE[0]);
+	uLoc_fProj    = shaderInstanceGetUniformLocation(fProgram.vertexShader, "projection");
+	uLoc_fMv      = shaderInstanceGetUniformLocation(fProgram.vertexShader, "modelView");
+	uLoc_fSwayU   = shaderInstanceGetUniformLocation(fProgram.vertexShader, "swayU");
+	uLoc_fSwayAmp = shaderInstanceGetUniformLocation(fProgram.vertexShader, "swayAmp");
+
 	// Shader eau (Fragment Lighting + Normal Mapping + Fresnel)
 	wshader_dvlb = DVLB_ParseFile((u32*)wshader_shbin, wshader_shbin_size);
 	shaderProgramInit(&wProgram);
@@ -2145,8 +2264,8 @@ static void sceneInit(void)
 	initMorton();
 	for (int i = 0; i < ILE_SEGMENTS; i++) rtab[i] = rayon_calc(i);
 	build_hmap();
+	place_trees();   // avant build_island() pour calculer l'Ambient Occlusion sous chaque arbre
 	build_island();
-	place_trees();
 	build_player();
 	build_sky();
 	build_sea();
@@ -2222,6 +2341,18 @@ static void sceneInit(void)
 	C3D_LightEnvFresnel(&waterLightEnv, GPU_PRI_ALPHA_FRESNEL);
 	C3D_LightInit(&waterLight, &waterLightEnv);
 
+	// Environnement d'éclairage par pixel du monde : Soleil/Lune + Feu de camp + Cristal/Onde Solaire
+	C3D_LightEnvInit(&worldLightEnv);
+	C3D_LightEnvMaterial(&worldLightEnv, &worldPicaMat);
+	LightLut_Phong(&lut_worldSpec, 24.0f);
+	C3D_LightEnvLut(&worldLightEnv, GPU_LUT_D0, GPU_LUTINPUT_NH, false, &lut_worldSpec);
+	LightLutDA_Quadratic(&lut_pointAttn, 0.1f, 3.8f, 0.35f, 0.45f);
+	C3D_LightInit(&sunLight,  &worldLightEnv);
+	C3D_LightInit(&campLight, &worldLightEnv);
+	C3D_LightDistAttn(&campLight, &lut_pointAttn);
+	C3D_LightInit(&crysLight, &worldLightEnv);
+	C3D_LightDistAttn(&crysLight, &lut_pointAttn);
+
 	// Brouillard matériel : fond l'océan dans l'horizon du ciel
 	FogLut_Exp(&fog_lut, 0.025f, 1.6f, 0.1f, 200.0f);
 	C3D_FogLutBind(&fog_lut);
@@ -2246,6 +2377,33 @@ static void setSimpleTexEnv(void)
 	C3D_TexEnvInit(C3D_GetTexEnv(1));
 	C3D_TexEnvInit(C3D_GetTexEnv(2));
 	C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
+}
+
+static void setWorldLightTexEnv(void)
+{
+	// Stage 0 : texture * lumière par pixel (diffus + ambiant)
+	C3D_TexEnv* e0 = C3D_GetTexEnv(0);
+	C3D_TexEnvInit(e0);
+	C3D_TexEnvSrc(e0, C3D_RGB, GPU_TEXTURE0, GPU_FRAGMENT_PRIMARY_COLOR, 0);
+	C3D_TexEnvFunc(e0, C3D_RGB, GPU_MODULATE);
+	C3D_TexEnvSrc(e0, C3D_Alpha, GPU_TEXTURE0, 0, 0);
+	C3D_TexEnvFunc(e0, C3D_Alpha, GPU_REPLACE);
+
+	// Stage 1 : applique l'Ambient Occlusion précalculée (outclr)
+	C3D_TexEnv* e1 = C3D_GetTexEnv(1);
+	C3D_TexEnvInit(e1);
+	C3D_TexEnvSrc(e1, C3D_RGB, GPU_PREVIOUS, GPU_PRIMARY_COLOR, 0);
+	C3D_TexEnvFunc(e1, C3D_RGB, GPU_MODULATE);
+	C3D_TexEnvSrc(e1, C3D_Alpha, GPU_PREVIOUS, 0, 0);
+	C3D_TexEnvFunc(e1, C3D_Alpha, GPU_REPLACE);
+
+	// Stage 2 : ajoute le spéculaire par pixel (éclat doré / lune)
+	C3D_TexEnv* e2 = C3D_GetTexEnv(2);
+	C3D_TexEnvInit(e2);
+	C3D_TexEnvSrc(e2, C3D_RGB, GPU_PREVIOUS, GPU_FRAGMENT_SECONDARY_COLOR, 0);
+	C3D_TexEnvFunc(e2, C3D_RGB, GPU_ADD);
+	C3D_TexEnvSrc(e2, C3D_Alpha, GPU_PREVIOUS, 0, 0);
+	C3D_TexEnvFunc(e2, C3D_Alpha, GPU_REPLACE);
 }
 
 // Dessine un disque (soleil / lune / bloom) dans la direction dir (monde) selon la rotation rot
@@ -2358,7 +2516,7 @@ static void sceneRender(float iod)
 	C3D_CullFace(GPU_CULL_NONE);
 	drawSky(&camRot);
 
-	// 2. --- Scène principale (backface culling activé sur les volumes fermés) ---
+	// 2. --- Scène principale en Fragment Lighting par pixel + AO + 3 Lumières matérielles ---
 	C3D_CullFace(GPU_CULL_BACK_CCW);
 	C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
 	C3D_TexBind(0, &pal_tex);
@@ -2373,16 +2531,139 @@ static void sceneRender(float iod)
 	normalize3(H);
 	float amb[3] = { fmaxf(cur[9], 0.14f), fmaxf(cur[10], 0.14f), fmaxf(cur[11], 0.18f) };
 
+	// Activation du Fragment Lighting + Lumières ponctuelles sur terrain, arbres, village, joueur et barque
+	C3D_BindProgram(&fProgram);
+	setWorldLightTexEnv();
+	C3D_LightEnvBind(&worldLightEnv);
+	C3D_LightEnvAmbient(&worldLightEnv, amb[0], amb[1], amb[2]);
+	{
+		// Lumière 0 : Soleil / Lune directionnelle (w = 0)
+		C3D_FVec sunV = FVec4_New(lv[0], lv[1], lv[2], 0.0f);
+		C3D_LightPosition(&sunLight, &sunV);
+		C3D_LightColor(&sunLight, cur[12], cur[13], cur[14]);
+
+		// Lumière 1 : Feu de camp devant la cabane (ponctuelle w = 1, vacillante la nuit)
+		float ffVis = clamp01((0.10f - sunElev) * 6.0f);
+		if (ffVis > 0.01f)
+		{
+			float cy = ground(campX, campZ) + 0.18f;
+			C3D_FVec cpV = FVec4_New(
+				camView.r[0].x * campX + camView.r[0].y * cy + camView.r[0].z * campZ + camView.r[0].w,
+				camView.r[1].x * campX + camView.r[1].y * cy + camView.r[1].z * campZ + camView.r[1].w,
+				camView.r[2].x * campX + camView.r[2].y * cy + camView.r[2].z * campZ + camView.r[2].w, 1.0f);
+			C3D_LightEnable(&campLight, true);
+			C3D_LightPosition(&campLight, &cpV);
+			float fInt = ffVis * (1.25f + 0.25f * sinf(waterT * 9.0f));
+			C3D_LightColor(&campLight, fInt, fInt * 0.50f, fInt * 0.12f);
+		}
+		else
+		{
+			C3D_LightEnable(&campLight, false);
+		}
+
+		// Lumière 2 : Flash d'Onde Solaire OU cristal visible le plus proche OU lanterne du Phare
+		bool cOn = false;
+		float lx = 0, ly = 0, lz = 0, lr = 0, lg = 0, lb = 0;
+		if (atkT > 0.0f)
+		{
+			float p = atkT / 0.28f;
+			lx = px; ly = py + 0.22f; lz = pz;
+			if (solarBoost) { lr = 0.4f * p * 1.5f; lg = 1.0f * p * 1.5f; lb = 1.0f * p * 1.5f; }
+			else            { lr = 1.0f * p * 1.5f; lg = 0.8f * p * 1.5f; lb = 0.2f * p * 1.5f; }
+			cOn = true;
+		}
+		else
+		{
+			bool isNight = sunElev < 0.08f;
+			float bestD2 = 4.5f * 4.5f;
+			for (int i = 0; i < NB_CRYSTALS; i++)
+			{
+				if (crystals[i].got || (crystals[i].nightOnly && !isNight)) continue;
+				float dx = crystals[i].x - px, dz = crystals[i].z - pz, d2 = dx * dx + dz * dz;
+				if (d2 < bestD2)
+				{
+					bestD2 = d2; cOn = true;
+					lx = crystals[i].x; ly = crystals[i].y + 0.08f; lz = crystals[i].z;
+					if (crystals[i].nightOnly) { lr = 0.90f; lg = 0.42f; lb = 1.25f; }
+					else                       { lr = 0.25f; lg = 1.05f; lb = 1.25f; }
+				}
+			}
+			if (lhLit)
+			{
+				float dx = lhX - px, dz = lhZ - pz, d2 = dx * dx + dz * dz;
+				if (d2 < bestD2)
+				{
+					cOn = true;
+					lx = lhX; ly = lhY + 2.30f; lz = lhZ;
+					lr = 1.40f; lg = 1.18f; lb = 0.55f;
+				}
+			}
+		}
+		if (cOn)
+		{
+			C3D_FVec crV = FVec4_New(
+				camView.r[0].x * lx + camView.r[0].y * ly + camView.r[0].z * lz + camView.r[0].w,
+				camView.r[1].x * lx + camView.r[1].y * ly + camView.r[1].z * lz + camView.r[1].w,
+				camView.r[2].x * lx + camView.r[2].y * ly + camView.r[2].z * lz + camView.r[2].w, 1.0f);
+			C3D_LightEnable(&crysLight, true);
+			C3D_LightPosition(&crysLight, &crV);
+			C3D_LightColor(&crysLight, lr, lg, lb);
+		}
+		else
+		{
+			C3D_LightEnable(&crysLight, false);
+		}
+	}
+
+	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_fProj, &projection);
+	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_fMv,   &camView);
+	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_fSwayU,   sinf(swayT), cosf(swayT), 0.0f, 0.0f);
+	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_fSwayAmp, 0.03f, 0.0f, 0.02f, 0.0f);
+
+	// Terrain + Îlots + Phare / Cabane / Ruines
+	C3D_DrawArrays(GPU_TRIANGLES, OFF_ILE, ILE_VERTS);
+	C3D_DrawArrays(GPU_TRIANGLES, OFF_ISLETS, n_islets);
+	C3D_DrawArrays(GPU_TRIANGLES, OFF_LH, n_lh);
+
+	// Arbres + Décor (rochers/buissons/fleurs) + Joueur + Barque (toujours en Fragment Lighting)
+	C3D_DrawArrays(GPU_TRIANGLES, OFF_TREES, n_trees * TREE_VERTS);
+	C3D_CullFace(GPU_CULL_NONE);
+	C3D_DrawArrays(GPU_TRIANGLES, OFF_PROPS, n_props);
+	C3D_CullFace(GPU_CULL_BACK_CCW);
+	if (!firstPerson)
+	{
+		C3D_Mtx m;
+		Mtx_Copy(&m, &camView);
+		float bob = onGround ? (0.012f * fabsf(sinf(walkT))) : 0.0f;
+		Mtx_Translate(&m, px, py + bob, pz, true);
+		Mtx_RotateY(&m, pyaw, true);
+		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_fMv, &m);
+		C3D_DrawArrays(GPU_TRIANGLES, OFF_PLAYER, n_player);
+	}
+	{
+		C3D_Mtx bm;
+		Mtx_Copy(&bm, &camView);
+		float by = WATER_Y + 0.012f * sinf(waterT * 1.6f);
+		Mtx_Translate(&bm, boatX, by, boatZ, true);
+		Mtx_RotateY(&bm, boatYaw, true);
+		Mtx_RotateZ(&bm, 0.05f * sinf(waterT * 1.9f), true);
+		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_fMv, &bm);
+		C3D_DrawArrays(GPU_TRIANGLES, OFF_BOAT, n_boat);
+	}
+
+	// Retour au shader simple pour les ombres, nuages, mouettes, cristaux émissifs et ennemis
+	C3D_BindProgram(&program);
+	setSimpleTexEnv();
+	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_projection, &projection);
+	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_material,   &material);
+	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_swayU,    sinf(swayT), cosf(swayT), 0.0f, 0.0f);
+	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_swayAmp,  0.03f, 0.0f, 0.02f, 0.0f);
+	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_uvOffset, 0.0f, 0.0f, 0.0f, 0.0f);
 	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &camView);
 	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_lightVec,     -lv[0], -lv[1], -lv[2], 0.0f);
 	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_lightHalfVec, -H[0],  -H[1],  -H[2],  0.0f);
 	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_lightClr,     cur[12], cur[13], cur[14], 1.0f);
 	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr,       amb[0], amb[1], amb[2], 1.0f);
-
-	// Terrain complet (dessus + talus sous-marin) + Îlots lointains + Phare
-	C3D_DrawArrays(GPU_TRIANGLES, OFF_ILE, ILE_VERTS);
-	C3D_DrawArrays(GPU_TRIANGLES, OFF_ISLETS, n_islets);
-	C3D_DrawArrays(GPU_TRIANGLES, OFF_LH, n_lh);
 
 	// Mouettes dans le ciel (sans culling pour voir dessus et dessous des ailes)
 	C3D_CullFace(GPU_CULL_NONE);
@@ -2399,7 +2680,7 @@ static void sceneRender(float iod)
 		              fmaxf(cur[9] * 1.4f, 0.22f), fmaxf(cur[10] * 1.4f, 0.22f), fmaxf(cur[11] * 1.5f, 0.28f), 1.0f);
 		C3D_DrawArrays(GPU_TRIANGLES, OFF_CLOUDS, n_clouds);
 		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &camView);
-	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, amb[0], amb[1], amb[2], 1.0f);
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, amb[0], amb[1], amb[2], 1.0f);
 	}
 
 	// Ombres conformes au relief (surface ouverte -> sans culling)
@@ -2416,34 +2697,6 @@ static void sceneRender(float iod)
 		C3D_TexBind(0, &pal_tex);
 		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_lightClr, cur[12], cur[13], cur[14], 1.0f);
 		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr,   amb[0], amb[1], amb[2], 1.0f);
-	}
-
-	// Arbres + Décor (rochers/buissons/fleurs -> sans culling pour les brins plats) + Joueur (masqué en 1re personne)
-	C3D_DrawArrays(GPU_TRIANGLES, OFF_TREES, n_trees * TREE_VERTS);
-	C3D_CullFace(GPU_CULL_NONE);
-	C3D_DrawArrays(GPU_TRIANGLES, OFF_PROPS, n_props);
-	C3D_CullFace(GPU_CULL_BACK_CCW);
-	if (!firstPerson)
-	{
-		C3D_Mtx m;
-		Mtx_Copy(&m, &camView);
-		float bob = onGround ? (0.012f * fabsf(sinf(walkT))) : 0.0f;
-		Mtx_Translate(&m, px, py + bob, pz, true);
-		Mtx_RotateY(&m, pyaw, true);
-		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &m);
-		C3D_DrawArrays(GPU_TRIANGLES, OFF_PLAYER, n_player);
-	}
-
-	// Barque (tangage sur les vagues)
-	{
-		C3D_Mtx bm;
-		Mtx_Copy(&bm, &camView);
-		float by = WATER_Y + 0.012f * sinf(waterT * 1.6f);
-		Mtx_Translate(&bm, boatX, by, boatZ, true);
-		Mtx_RotateY(&bm, boatYaw, true);
-		Mtx_RotateZ(&bm, 0.05f * sinf(waterT * 1.9f), true);
-		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &bm);
-		C3D_DrawArrays(GPU_TRIANGLES, OFF_BOAT, n_boat);
 	}
 
 	// Cristaux lumineux + Ombres Corrompues (ennemis)
@@ -2801,6 +3054,8 @@ static void sceneExit(void)
 	C3D_TexDelete(&water_norm_tex);
 	linearFree(vbo);
 	if (tex_staging) { linearFree(tex_staging); tex_staging = NULL; }
+	shaderProgramFree(&fProgram);
+	DVLB_Free(fshader_dvlb);
 	shaderProgramFree(&wProgram);
 	DVLB_Free(wshader_dvlb);
 	shaderProgramFree(&program);
