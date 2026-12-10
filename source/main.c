@@ -809,6 +809,15 @@ static void build_sea(void)
 #define PROP_MAX    5600
 #define NB_FF       45
 #define FF_VERTS    (NB_FF * 6)
+#define NB_CRYSTALS 10
+#define CRYS_VERTS  24
+
+typedef struct { float x, y, z, ph; bool nightOnly, got; float popT; } Crystal;
+static Crystal crystals[NB_CRYSTALS];
+static vertex  crystal_mesh[CRYS_VERTS];
+static int     crystalsGot = 0;
+static float   playTimer = 0.0f;
+static bool    gameWon = false;
 
 static vertex clouds[CLOUD_MAX];
 static int    n_clouds = 0;
@@ -995,6 +1004,36 @@ static void init_fireflies(void)
 	}
 }
 
+static void init_crystals(void)
+{
+	int n = 0;
+	add_octa(crystal_mesh, &n, CRYS_VERTS, 0.0f, 0.0f, 0.0f, 0.075f, 0.155f, 0.075f, 0.0f, C_WHITE);
+	// 7 cristaux solaires (toujours visibles) + 3 cristaux lunaires (visibles la nuit / crépuscule)
+	static const float pos[NB_CRYSTALS][4] = {
+		{  1.25f,  0.55f, 0.16f, 0 },
+		{ -1.40f,  0.90f, 0.16f, 0 },
+		{  0.30f, -1.75f, 0.18f, 0 },
+		{ -0.85f, -1.30f, 0.34f, 0 }, // en hauteur -> saut !
+		{  2.15f, -0.70f, 0.15f, 0 }, // près de la plage
+		{ -2.10f, -0.45f, 0.15f, 0 },
+		{  0.80f,  1.95f, 0.32f, 0 }, // en hauteur -> saut !
+		{  1.55f,  1.35f, 0.20f, 1 }, // lunaire
+		{ -1.65f,  1.30f, 0.22f, 1 }, // lunaire
+		{  0.00f,  0.95f, 0.35f, 1 }, // lunaire en hauteur
+	};
+	crystalsGot = 0; playTimer = 0.0f; gameWon = false;
+	for (int i = 0; i < NB_CRYSTALS; i++)
+	{
+		crystals[i].x = pos[i][0];
+		crystals[i].z = pos[i][1];
+		crystals[i].y = ground(pos[i][0], pos[i][1]) + pos[i][2];
+		crystals[i].ph = i * 0.9f;
+		crystals[i].nightOnly = pos[i][3] > 0.5f;
+		crystals[i].got = false;
+		crystals[i].popT = 0.0f;
+	}
+}
+
 // ======================= OMBRES (maillage qui épouse le relief) =======================
 #define SH_G      3
 #define SH_VERTS  (SH_G * SH_G * 6)
@@ -1015,7 +1054,8 @@ static void init_fireflies(void)
 #define OFF_ISLETS  (OFF_CLOUDS + CLOUD_MAX)
 #define OFF_PROPS   (OFF_ISLETS + ISLET_MAX)
 #define OFF_FF      (OFF_PROPS + PROP_MAX)
-#define VBO_VERTS   (OFF_FF + FF_VERTS)
+#define OFF_CRYSTAL (OFF_FF + FF_VERTS)
+#define VBO_VERTS   (OFF_CRYSTAL + CRYS_VERTS)
 
 static vertex* vbo;
 
@@ -1136,7 +1176,7 @@ static void sceneUpdate(float speed)
 	normalize3(Lw);
 }
 
-static void gameUpdate(float ix, float iy, float camTurnX, float camTurnY, bool run, bool jump)
+static void gameUpdate(float ix, float iy, float camTurnX, float camTurnY, bool run, bool jumpDown, bool jumpHeld)
 {
 	camYaw   += camTurnX * dt;
 	camPitch += camTurnY * dt;
@@ -1154,13 +1194,19 @@ static void gameUpdate(float ix, float iy, float camTurnX, float camTurnY, bool 
 	float fx = sinf(camYaw), fz = -cosf(camYaw);
 	float rx = cosf(camYaw), rz =  sinf(camYaw);
 
+	// Saut + parapente (maintenir L en l'air en descendant pour planer !)
+	if (jumpDown && onGround) { vy = 1.75f; onGround = false; }
+	bool gliding = !onGround && jumpHeld && vy < 0.0f;
+	vy -= (gliding ? 1.1f : 5.2f) * dt;
+	if (gliding && vy < -0.35f) vy = -0.35f;
+
 	float mx = rx * ix + fx * iy, mz = rz * ix + fz * iy;
 	float mag = sqrtf(mx * mx + mz * mz);
 	bool moving = mag > 0.05f;
 	if (moving)
 	{
 		if (mag > 1.0f) { mx /= mag; mz /= mag; mag = 1.0f; }
-		float spd = (run ? 0.95f : 0.48f) * dt;
+		float spd = (gliding ? 1.15f : (run ? 0.95f : 0.48f)) * dt;
 		float nx = px + mx * spd, nz = pz + mz * spd;
 		if (walkable(nx, pz)) px = nx;
 		if (walkable(px, nz)) pz = nz;
@@ -1173,12 +1219,27 @@ static void gameUpdate(float ix, float iy, float camTurnX, float camTurnY, bool 
 		if (onGround) walkT += dt * (run ? 14.0f : 9.0f);
 	}
 
-	// Saut et gravité
-	if (jump && onGround) { vy = 1.65f; onGround = false; }
-	vy -= 5.2f * dt;
 	py += vy * dt;
 	float gy = ground(px, pz);
 	if (py <= gy) { py = gy; vy = 0.0f; onGround = true; }
+
+	// Collecte des cristaux + chrono
+	if (!gameWon) playTimer += dt;
+	bool isNight = sunElev < 0.08f;
+	for (int i = 0; i < NB_CRYSTALS; i++)
+	{
+		if (crystals[i].popT > 0.0f) crystals[i].popT = fmaxf(0.0f, crystals[i].popT - dt * 2.2f);
+		if (crystals[i].got) continue;
+		if (crystals[i].nightOnly && !isNight) continue;
+		float dx = px - crystals[i].x, dy = (py + 0.12f) - crystals[i].y, dz = pz - crystals[i].z;
+		if (dx * dx + dy * dy + dz * dz < 0.28f * 0.28f)
+		{
+			crystals[i].got = true;
+			crystals[i].popT = 1.0f;
+			crystalsGot++;
+			if (crystalsGot >= NB_CRYSTALS) gameWon = true;
+		}
+	}
 
 	float bob = onGround ? (0.010f * fabsf(sinf(walkT))) : 0.0f;
 	Mtx_Identity(&camView);
@@ -1299,6 +1360,7 @@ static void sceneInit(void)
 	build_islets();
 	build_props();
 	init_fireflies();
+	init_crystals();
 
 	vbo = (vertex*)linearAlloc(VBO_VERTS * sizeof(vertex));
 	memset(vbo, 0, VBO_VERTS * sizeof(vertex));
@@ -1314,6 +1376,7 @@ static void sceneInit(void)
 	memcpy(vbo + OFF_CLOUDS, clouds, (size_t)n_clouds * sizeof(vertex));
 	memcpy(vbo + OFF_ISLETS, islets, (size_t)n_islets * sizeof(vertex));
 	memcpy(vbo + OFF_PROPS,  props,  (size_t)n_props  * sizeof(vertex));
+	memcpy(vbo + OFF_CRYSTAL, crystal_mesh, sizeof(crystal_mesh));
 	GSPGPU_FlushDataCache(vbo, VBO_VERTS * sizeof(vertex));
 
 	C3D_BufInfo* bufInfo = C3D_GetBufInfo();
@@ -1443,6 +1506,30 @@ static void drawSky(const C3D_Mtx* rot)
 	}
 }
 
+// Dessine les cristaux (solaires cyan + lunaires violets la nuit) avec leur éclat émissif
+static void drawCrystals(const C3D_Mtx* view, const float* amb)
+{
+	bool isNight = sunElev < 0.08f;
+	for (int i = 0; i < NB_CRYSTALS; i++)
+	{
+		const Crystal* C = &crystals[i];
+		if (C->got) continue;
+		if (C->nightOnly && !isNight) continue;
+		C3D_Mtx m;
+		Mtx_Copy(&m, view);
+		float bob = 0.035f * sinf(waterT * 1.8f + C->ph);
+		Mtx_Translate(&m, C->x, C->y + bob, C->z, true);
+		Mtx_RotateY(&m, waterT * 1.3f + C->ph, true);
+		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &m);
+		if (C->nightOnly)
+			C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, 0.85f, 0.42f, 1.0f, 1.0f);
+		else
+			C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, 0.20f, 0.92f, 1.0f, 1.0f);
+		C3D_DrawArrays(GPU_TRIANGLES, OFF_CRYSTAL, CRYS_VERTS);
+	}
+	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, amb[0], amb[1], amb[2], 1.0f);
+}
+
 static void sceneRender(float iod)
 {
 	if (iod != 0.0f)
@@ -1535,6 +1622,9 @@ static void sceneRender(float iod)
 		C3D_DrawArrays(GPU_TRIANGLES, OFF_PLAYER, n_player);
 	}
 
+	// Cristaux lumineux
+	drawCrystals(&camView, amb);
+
 	// 3. --- Marquage Stencil (=1) avec un simple disque de 24 triangles (ultra léger GPU) ---
 	C3D_CullFace(GPU_CULL_NONE);
 	C3D_DepthTest(true, GPU_GREATER, (GPU_WRITEMASK)0);
@@ -1597,6 +1687,8 @@ static void sceneRender(float iod)
 		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &m);
 		C3D_DrawArrays(GPU_TRIANGLES, OFF_PLAYER, n_player);
 	}
+
+	drawCrystals(&reflView, amb);
 
 	// 5. --- Surface d'eau "RTX" : Fragment Lighting + Normal Map 128x128 + Fresnel + Spéculaire ---
 	{
@@ -1676,16 +1768,42 @@ static void sceneRender(float iod)
 		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr,   0.95f, 0.98f, 1.0f, 0.45f * (0.25f + 0.75f * bright));
 		C3D_DrawArrays(GPU_TRIANGLES, OFF_FOAM, FOAM_VERTS);
 
-		// Lucioles lumineuses le soir / la nuit (mélange additif)
+		// Lucioles + halos lumineux des cristaux (mélange additif)
+		C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE, GPU_SRC_ALPHA, GPU_ONE);
 		float ffVis = clamp01((0.10f - sunElev) * 6.0f);
 		if (ffVis > 0.0f)
 		{
-			C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE, GPU_SRC_ALPHA, GPU_ONE);
 			C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &camView);
 			C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, 0.78f, 1.0f, 0.32f, 0.95f * ffVis);
 			C3D_DrawArrays(GPU_TRIANGLES, OFF_FF, FF_VERTS);
-			C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
 		}
+		// Halos autour des cristaux + flash lors de la collecte
+		bool isNight = sunElev < 0.08f;
+		for (int i = 0; i < NB_CRYSTALS; i++)
+		{
+			const Crystal* C = &crystals[i];
+			bool showHalo = (!C->got && (!C->nightOnly || isNight));
+			if (!showHalo && C->popT <= 0.0f) continue;
+			float wy = C->y + 0.035f * sinf(waterT * 1.8f + C->ph);
+			// Position du cristal en repère vue (billboard face à la caméra)
+			float vx = camView.r[0].x * C->x + camView.r[0].y * wy + camView.r[0].z * C->z + camView.r[0].w;
+			float vy2 = camView.r[1].x * C->x + camView.r[1].y * wy + camView.r[1].z * C->z + camView.r[1].w;
+			float vz = camView.r[2].x * C->x + camView.r[2].y * wy + camView.r[2].z * C->z + camView.r[2].w;
+			if (vz > -0.1f) continue;
+			float sc = showHalo ? (0.022f + 0.004f * sinf(waterT * 3.0f + C->ph)) : (0.022f + 0.065f * (1.0f - C->popT));
+			float al = showHalo ? 0.65f : C->popT;
+			C3D_Mtx bm;
+			Mtx_Identity(&bm);
+			Mtx_Translate(&bm, vx, vy2, vz, true);
+			Mtx_Scale(&bm, sc, sc, 1.0f);
+			C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &bm);
+			if (C->nightOnly)
+				C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, 0.85f, 0.45f, 1.0f, al);
+			else
+				C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, 0.25f, 0.95f, 1.0f, al);
+			C3D_DrawArrays(GPU_TRIANGLES, OFF_SUN, SUN_VERTS);
+		}
+		C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
 		C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
 	}
 }
@@ -1809,7 +1927,7 @@ int main()
 			// Après FrameBegin : le GPU a fini la frame précédente, on peut réécrire textures et vertices dynamiques
 			if (satDirty) { fillPalTexture(&pal_tex); fillWaterTexture(&water_tex); }
 			sceneUpdate(speed);
-			gameUpdate(ix, iy, camTurnX, camTurnY, (kHeld & KEY_R) != 0, (kDown & KEY_L) != 0);
+			gameUpdate(ix, iy, camTurnX, camTurnY, (kHeld & KEY_R) != 0, (kDown & KEY_L) != 0, (kHeld & KEY_L) != 0);
 
 			C3D_RenderTargetClear(targetLeft, C3D_CLEAR_ALL, clearColor, 0);
 			C3D_FrameDrawOn(targetLeft);
@@ -1823,19 +1941,58 @@ int main()
 			}
 		C3D_FrameEnd(0);
 
+		static u64 lastMap = 0;
+		if (now - lastMap >= 250)
+		{
+			consoleSelect(&bottomScreen);
+			// Mini-carte radar de l'île (15x11 à droite, colonnes 24..38, lignes 1..11)
+			const int MW = 15, MH = 11;
+			bool isNight = sunElev < 0.08f;
+			int pGX = (int)((px / 3.4f + 1.0f) * 0.5f * (MW - 1) + 0.5f);
+			int pGZ = (int)((pz / 3.4f + 1.0f) * 0.5f * (MH - 1) + 0.5f);
+			// Flèche directionnelle selon la caméra
+			float ang = fmodf(camYaw, 2.0f * M_PI); if (ang < 0) ang += 2.0f * M_PI;
+			char pCh = (ang < 0.78f || ang > 5.50f) ? '^' : (ang < 2.35f ? '>' : (ang < 3.93f ? 'v' : '<'));
+			for (int my = 0; my < MH; my++)
+			{
+				char row[16];
+				float wz = ((float)my / (MH - 1) * 2.0f - 1.0f) * 3.4f;
+				for (int mx = 0; mx < MW; mx++)
+				{
+					float wx = ((float)mx / (MW - 1) * 2.0f - 1.0f) * 3.4f;
+					row[mx] = walkable(wx, wz) ? '.' : '~';
+				}
+				for (int c = 0; c < NB_CRYSTALS; c++)
+				{
+					if (crystals[c].got) continue;
+					if (crystals[c].nightOnly && !isNight) continue;
+					int cx = (int)((crystals[c].x / 3.4f + 1.0f) * 0.5f * (MW - 1) + 0.5f);
+					int cz = (int)((crystals[c].z / 3.4f + 1.0f) * 0.5f * (MH - 1) + 0.5f);
+					if (cz == my && cx >= 0 && cx < MW) row[cx] = crystals[c].nightOnly ? 'o' : '*';
+				}
+				if (my == pGZ && pGX >= 0 && pGX < MW) row[pGX] = pCh;
+				row[MW] = '\0';
+				printf("\x1b[%d;24H%s", my + 1, row);
+			}
+			printf("\x1b[13;1HCristaux: %2d/%d  Temps: %02d:%02d%s\x1b[K",
+			       crystalsGot, NB_CRYSTALS, (int)playTimer / 60, (int)playTimer % 60,
+			       gameWon ? "  GAGNE!" : "");
+			printf("\x1b[14;1H(*: solaire  o: lunaire la nuit)\x1b[K");
+			lastMap = now;
+		}
+
 		if (now - lastPrint >= 1000)
 		{
 			consoleSelect(&bottomScreen);
-			printf("\x1b[1;1HFPS:    %d\x1b[K", frames);
-			printf("\x1b[2;1HCPU:    %6.2f%%\x1b[K", C3D_GetProcessingTime() * 6.0f);
-			printf("\x1b[3;1HGPU:    %6.2f%%\x1b[K", C3D_GetDrawingTime() * 6.0f);
-			printf("\x1b[4;1HCmdBuf: %6.2f%%\x1b[K", C3D_GetCmdBufUsage() * 100.0f);
-			printf("\x1b[6;1HHeure:  %02d:%02d%s\x1b[K", (int)(tod * 24.0f), (int)(tod * 1440.0f) % 60, paused ? " (pause)" : "");
-			printf("\x1b[7;1HMode:   %s | %s\x1b[K", wideMode ? "WIDE" : (iod > 0.0f ? "3D" : "2D"), firstPerson ? "1re pers" : "3e pers");
-			printf("\x1b[9;1HPad: marcher   R: courir   L: sauter");
-			printf("\x1b[10;1HABXY / C-Stick: camera   SELECT: 1P/3P");
-			printf("\x1b[11;1HD-Pad G/D: heure x10  H/B: sat (%.2f)\x1b[K", sat);
-			printf("\x1b[12;1HSTART: quitter");
+			printf("\x1b[1;1HFPS: %2d  CPU:%4.1f%%\x1b[K", frames, C3D_GetProcessingTime() * 6.0f);
+			printf("\x1b[2;1HGPU:%5.1f%% Cmd:%3.1f%%\x1b[K", C3D_GetDrawingTime() * 6.0f, C3D_GetCmdBufUsage() * 100.0f);
+			printf("\x1b[4;1HHeure: %02d:%02d%s\x1b[K", (int)(tod * 24.0f), (int)(tod * 1440.0f) % 60, paused ? " (P)" : "");
+			printf("\x1b[5;1H%s | %s\x1b[K", wideMode ? "WIDE" : (iod > 0.0f ? "3D" : "2D"), firstPerson ? "1re pers" : "3e pers");
+			printf("\x1b[6;1HSat: %.2f\x1b[K", sat);
+			printf("\x1b[16;1HPad: marcher  R: courir  L: saut/plane");
+			printf("\x1b[17;1HABXY/C-Stick: camera   SELECT: 1P/3P");
+			printf("\x1b[18;1HD-Pad G/D: heure x10   H/B: saturation");
+			printf("\x1b[19;1HSTART: quitter");
 			printf("\x1b[23;1H+-----------+-----------+-----------+");
 			printf("\x1b[24;1H|  %s  |  %s  |  %s  |",
 			       paused ? "REPREND" : " PAUSE ", wideMode ? "3D/2D  " : " WIDE  ", firstPerson ? "3e PERS" : "1rePERS");
