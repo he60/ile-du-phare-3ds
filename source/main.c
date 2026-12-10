@@ -50,7 +50,19 @@ static void set_uv(vertex* v, int col)
 	v->texcoord[1] = 0.5f;
 }
 
-// Triangle plat (normale de face, orientée à l'opposé du point ctr)
+// Garantit que le triangle (t[0], t[1], t[2]) est orienté CCW par rapport à sa normale (pour le backface culling)
+static void ensure_ccw(vertex* t)
+{
+	float u[3] = { t[1].position[0]-t[0].position[0], t[1].position[1]-t[0].position[1], t[1].position[2]-t[0].position[2] };
+	float v[3] = { t[2].position[0]-t[0].position[0], t[2].position[1]-t[0].position[1], t[2].position[2]-t[0].position[2] };
+	float c[3] = { u[1]*v[2]-u[2]*v[1], u[2]*v[0]-u[0]*v[2], u[0]*v[1]-u[1]*v[0] };
+	if (c[0]*t[0].normal[0] + c[1]*t[0].normal[1] + c[2]*t[0].normal[2] < 0.0f)
+	{
+		vertex tmp = t[1]; t[1] = t[2]; t[2] = tmp;
+	}
+}
+
+// Triangle plat (normale de face, orientée à l'opposé du point ctr, garanti CCW)
 static void flat_tri(vertex* o, const float* p0, const float* p1, const float* p2, int col, const float* ctr)
 {
 	float u[3] = { p1[0]-p0[0], p1[1]-p0[1], p1[2]-p0[2] };
@@ -58,7 +70,11 @@ static void flat_tri(vertex* o, const float* p0, const float* p1, const float* p
 	float n[3] = { u[1]*v[2]-u[2]*v[1], u[2]*v[0]-u[0]*v[2], u[0]*v[1]-u[1]*v[0] };
 	normalize3(n);
 	float c[3] = { (p0[0]+p1[0]+p2[0])/3 - ctr[0], (p0[1]+p1[1]+p2[1])/3 - ctr[1], (p0[2]+p1[2]+p2[2])/3 - ctr[2] };
-	if (n[0]*c[0] + n[1]*c[1] + n[2]*c[2] < 0) { n[0] = -n[0]; n[1] = -n[1]; n[2] = -n[2]; }
+	if (n[0]*c[0] + n[1]*c[1] + n[2]*c[2] < 0)
+	{
+		n[0] = -n[0]; n[1] = -n[1]; n[2] = -n[2];
+		const float* sw = p1; p1 = p2; p2 = sw;
+	}
 	const float* P[3] = { p0, p1, p2 };
 	for (int q = 0; q < 3; q++)
 	{
@@ -70,11 +86,11 @@ static void flat_tri(vertex* o, const float* p0, const float* p1, const float* p
 }
 
 // ======================= TERRAIN =======================
-#define ISLE_R        3.2f      // rayon moyen de l'île
-#define WATER_Y       0.045f    // niveau de la mer
-#define SEABED_Y     -0.45f     // profondeur du fond marin
-#define ILE_SEGMENTS    64
-#define RINGS           20
+#define ISLE_R          3.2f      // rayon moyen de l'île
+#define WATER_Y         0.045f    // niveau de la mer
+#define SEABED_Y       -0.45f     // profondeur du fond marin
+#define ILE_SEGMENTS    48
+#define RINGS           14
 #define ILE_TOP_VERTS   (ILE_SEGMENTS * (6 * RINGS - 3))
 #define ILE_SHELF_VERTS (ILE_SEGMENTS * 6)
 #define ILE_VERTS       (ILE_TOP_VERTS + ILE_SHELF_VERTS)
@@ -165,6 +181,7 @@ static void top_tri(int* n, int i0, int k0, int i1, int k1, int i2, int k2)
 	float y  = (t[0].position[1] + t[1].position[1] + t[2].position[1]) / 3.0f;
 	float ny = (t[0].normal[1] + t[1].normal[1] + t[2].normal[1]) / 3.0f;
 	int col = ny < 0.90f ? C_ROCK : (y < 0.09f ? C_SAND : (y > 0.30f ? C_GRASS2 : C_GRASS));
+	ensure_ccw(t);
 	for (int q = 0; q < 3; q++) { set_uv(&t[q], col); ile[(*n)++] = t[q]; }
 }
 
@@ -235,12 +252,14 @@ static int add_trunk(vertex* o, int n, const TreeInst* T)
 		float a0 = i * M_PI / 2.0f, a1 = (i + 1) * M_PI / 2.0f, am = (a0 + a1) * 0.5f;
 		float nx = cosf(am), nz = sinf(am);
 		float x0 = cosf(a0) * r, z0 = sinf(a0) * r, x1 = cosf(a1) * r, z1 = sinf(a1) * r;
-		tv(&o[n++], T, x0, 0, z0, nx, 0, nz, C_TRUNK);
-		tv(&o[n++], T, x1, 0, z1, nx, 0, nz, C_TRUNK);
-		tv(&o[n++], T, x1, h, z1, nx, 0, nz, C_TRUNK);
-		tv(&o[n++], T, x0, 0, z0, nx, 0, nz, C_TRUNK);
-		tv(&o[n++], T, x1, h, z1, nx, 0, nz, C_TRUNK);
-		tv(&o[n++], T, x0, h, z0, nx, 0, nz, C_TRUNK);
+		tv(&o[n], T, x0, 0, z0, nx, 0, nz, C_TRUNK);
+		tv(&o[n+1], T, x1, 0, z1, nx, 0, nz, C_TRUNK);
+		tv(&o[n+2], T, x1, h, z1, nx, 0, nz, C_TRUNK);
+		ensure_ccw(&o[n]); n += 3;
+		tv(&o[n], T, x0, 0, z0, nx, 0, nz, C_TRUNK);
+		tv(&o[n+1], T, x1, h, z1, nx, 0, nz, C_TRUNK);
+		tv(&o[n+2], T, x0, h, z0, nx, 0, nz, C_TRUNK);
+		ensure_ccw(&o[n]); n += 3;
 	}
 	return n;
 }
@@ -252,9 +271,10 @@ static int add_cone(vertex* o, int n, const TreeInst* T, float r, float y0, floa
 	{
 		float a0 = i * 2.0f * M_PI / TREE_SIDES, a1 = (i + 1) * 2.0f * M_PI / TREE_SIDES, am = (a0 + a1) * 0.5f;
 		float nx = cosf(am) * H / len, ny = r / len, nz = sinf(am) * H / len;
-		tv(&o[n++], T, cosf(a0) * r, y0, sinf(a0) * r, nx, ny, nz, T->fol);
-		tv(&o[n++], T, cosf(a1) * r, y0, sinf(a1) * r, nx, ny, nz, T->fol);
-		tv(&o[n++], T, 0.0f,         y1, 0.0f,         nx, ny, nz, T->fol);
+		tv(&o[n], T, cosf(a0) * r, y0, sinf(a0) * r, nx, ny, nz, T->fol);
+		tv(&o[n+1], T, cosf(a1) * r, y0, sinf(a1) * r, nx, ny, nz, T->fol);
+		tv(&o[n+2], T, 0.0f,         y1, 0.0f,         nx, ny, nz, T->fol);
+		ensure_ccw(&o[n]); n += 3;
 	}
 	return n;
 }
@@ -976,7 +996,7 @@ static void init_fireflies(void)
 }
 
 // ======================= OMBRES (maillage qui épouse le relief) =======================
-#define SH_G      4
+#define SH_G      3
 #define SH_VERTS  (SH_G * SH_G * 6)
 #define NB_SHADOWS (NB_TREES + 1)       // la dernière ombre est celle du joueur
 
@@ -1421,10 +1441,12 @@ static void sceneRender(float iod)
 	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_swayAmp,  0.03f, 0.0f, 0.02f, 0.0f);
 	C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_uvOffset, 0.0f, 0.0f, 0.0f, 0.0f);
 
-	// 1. --- Ciel normal ---
+	// 1. --- Ciel normal (sans culling) ---
+	C3D_CullFace(GPU_CULL_NONE);
 	drawSky(&camRot);
 
-	// 2. --- Scène principale (île + ombres + arbres + joueur) avec brouillard matériel ---
+	// 2. --- Scène principale (backface culling activé sur les volumes fermés) ---
+	C3D_CullFace(GPU_CULL_BACK_CCW);
 	C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
 	C3D_TexBind(0, &pal_tex);
 	u32 fogCol = ((u32)cur[2] << 16) | ((u32)cur[1] << 8) | (u32)cur[0];
@@ -1461,23 +1483,27 @@ static void sceneRender(float iod)
 		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr, amb[0], amb[1], amb[2], 1.0f);
 	}
 
-	// Ombres conformes au relief
+	// Ombres conformes au relief (surface ouverte -> sans culling)
 	{
 		float bright = fmaxf(cur[12], fmaxf(cur[13], cur[14]));
+		C3D_CullFace(GPU_CULL_NONE);
 		C3D_TexBind(0, &glow_tex);
 		C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_COLOR);
 		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_lightClr, 0.0f, 0.0f, 0.0f, 0.0f);
 		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr,   0.0f, 0.0f, 0.0f, 0.55f * clamp01(bright * 1.2f));
 		C3D_DrawArrays(GPU_TRIANGLES, OFF_SHADOW, NB_SHADOWS * SH_VERTS);
 		C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
+		C3D_CullFace(GPU_CULL_BACK_CCW);
 		C3D_TexBind(0, &pal_tex);
 		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_lightClr, cur[12], cur[13], cur[14], 1.0f);
 		C3D_FVUnifSet(GPU_VERTEX_SHADER, uLoc_ambClr,   amb[0], amb[1], amb[2], 1.0f);
 	}
 
-	// Arbres + Décor (rochers, buissons, herbes & fleurs au vent) + Joueur
+	// Arbres + Décor (rochers/buissons/fleurs -> sans culling pour les brins plats) + Joueur
 	C3D_DrawArrays(GPU_TRIANGLES, OFF_TREES, n_trees * TREE_VERTS);
+	C3D_CullFace(GPU_CULL_NONE);
 	C3D_DrawArrays(GPU_TRIANGLES, OFF_PROPS, n_props);
+	C3D_CullFace(GPU_CULL_BACK_CCW);
 	{
 		C3D_Mtx m;
 		Mtx_Copy(&m, &camView);
@@ -1489,6 +1515,7 @@ static void sceneRender(float iod)
 	}
 
 	// 3. --- Marquage Stencil (=1) avec un simple disque de 24 triangles (ultra léger GPU) ---
+	C3D_CullFace(GPU_CULL_NONE);
 	C3D_DepthTest(true, GPU_GREATER, (GPU_WRITEMASK)0);
 	C3D_StencilTest(true, GPU_ALWAYS, 1, 0xFF, 0xFF);
 	C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_REPLACE);
@@ -1506,6 +1533,7 @@ static void sceneRender(float iod)
 	drawSky(&reflRot);
 
 	C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
+	C3D_CullFace(GPU_CULL_FRONT_CCW);   // miroir inverse le sens des triangles
 	C3D_FogGasMode(GPU_FOG, GPU_PLAIN_DENSITY, false);
 	C3D_TexBind(0, &pal_tex);
 	Mtx_Copy(&reflView, &camView);
@@ -1551,6 +1579,7 @@ static void sceneRender(float iod)
 
 	// 5. --- Surface d'eau "RTX" : Fragment Lighting + Normal Map 128x128 + Fresnel + Spéculaire ---
 	{
+		C3D_CullFace(GPU_CULL_NONE);
 		C3D_BindProgram(&wProgram);
 		C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR); // recouvre exactement stencil == 1
 
