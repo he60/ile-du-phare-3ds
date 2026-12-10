@@ -404,7 +404,7 @@ static void uploadLinearTex(C3D_Tex* tex, const u32* lin, int w, int h)
 // Bruit déterministe rapide pour générer des textures riches (herbe, sable, roche, bois, feuillage)
 static float hash2f(int x, int y, int seed)
 {
-	u32 h = (u32)(x * 374761393 + y * 668265263 + seed * 1442695041);
+	u32 h = (u32)x * 374761393u + (u32)y * 668265263u + (u32)seed * 1442695041u;
 	h = (h ^ (h >> 13)) * 1274126177u;
 	return ((h ^ (h >> 16)) & 0xFFFF) / 65535.0f;
 }
